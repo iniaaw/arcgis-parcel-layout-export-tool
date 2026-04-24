@@ -1,0 +1,613 @@
+# -*- coding: utf-8 -*-
+import os
+
+import arcpy
+
+
+NAME_FIELD = "名称"
+INFO_FIELD = "信息"
+SHEET_FIELD = "图幅名"
+FIXED_SCALE = 5000
+TEXT_ELEMENT_NAME = "动态标志文本"
+LAYOUT_NAME_1 = "基本农田套"
+LAYOUT_NAME_2 = "三区三线分布图"
+IMAGE_LAYOUT_NAME = "2024年现状图"
+IMAGE_EXTENSIONS = (".tif", ".tiff")
+
+
+class Toolbox(object):
+    def __init__(self):
+        self.label = "宗地图斑布局出图工具箱"
+        self.alias = "parcel_layout_export_tools"
+        self.tools = [CenterFeatureInLayout]
+
+
+class CenterFeatureInLayout(object):
+    def __init__(self):
+        self.label = "图斑固定比例尺多布局出图"
+        self.description = (
+            "在当前 ArcGIS Pro 项目中按勾选布局批量导出 PDF，"
+            "支持两个图斑居中布局和固定 2024 年现状图影像布局。"
+        )
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        params = []
+
+        param_feature_layer = arcpy.Parameter(
+            displayName="输入图斑图层",
+            name="feature_layer",
+            datatype="GPFeatureLayer",
+            parameterType="Required",
+            direction="Input",
+        )
+        params.append(param_feature_layer)
+
+        param_export_layout_1 = arcpy.Parameter(
+            displayName="输出基本农田套",
+            name="export_layout_1",
+            datatype="GPBoolean",
+            parameterType="Optional",
+            direction="Input",
+        )
+        param_export_layout_1.value = True
+        params.append(param_export_layout_1)
+
+        param_export_layout_2 = arcpy.Parameter(
+            displayName="输出三区三线分布图",
+            name="export_layout_2",
+            datatype="GPBoolean",
+            parameterType="Optional",
+            direction="Input",
+        )
+        param_export_layout_2.value = True
+        params.append(param_export_layout_2)
+
+        param_export_image_layout = arcpy.Parameter(
+            displayName="输出2024年现状图",
+            name="export_image_layout",
+            datatype="GPBoolean",
+            parameterType="Optional",
+            direction="Input",
+        )
+        param_export_image_layout.value = True
+        params.append(param_export_image_layout)
+
+        param_image_folder = arcpy.Parameter(
+            displayName="影像文件夹",
+            name="image_folder",
+            datatype="DEFolder",
+            parameterType="Optional",
+            direction="Input",
+        )
+        params.append(param_image_folder)
+
+        param_output_folder = arcpy.Parameter(
+            displayName="输出文件夹",
+            name="output_folder",
+            datatype="DEFolder",
+            parameterType="Required",
+            direction="Input",
+        )
+        params.append(param_output_folder)
+
+        param_selected_only = arcpy.Parameter(
+            displayName="仅处理当前图层记录",
+            name="selected_only",
+            datatype="GPBoolean",
+            parameterType="Optional",
+            direction="Input",
+        )
+        param_selected_only.value = True
+        params.append(param_selected_only)
+
+        self._update_enabled_parameters(params)
+        return params
+
+    def isLicensed(self):
+        return True
+
+    def updateParameters(self, parameters):
+        self._update_enabled_parameters(parameters)
+        return
+
+    def execute(self, parameters, messages):
+        feature_layer = parameters[0].valueAsText
+        export_layout_1 = self._parameter_as_bool(parameters[1], True)
+        export_layout_2 = self._parameter_as_bool(parameters[2], True)
+        export_image_layout = self._parameter_as_bool(parameters[3], True)
+        image_folder = parameters[4].valueAsText
+        output_folder = parameters[5].valueAsText
+        selected_only = self._parameter_as_bool(parameters[6], True)
+
+        if not any([export_layout_1, export_layout_2, export_image_layout]):
+            raise arcpy.ExecuteError("请至少勾选一个输出布局。")
+
+        if export_image_layout:
+            if not image_folder:
+                raise arcpy.ExecuteError("已勾选输出2024年现状图，请选择影像文件夹。")
+            if not os.path.isdir(image_folder):
+                raise arcpy.ExecuteError("影像文件夹不存在: {0}".format(image_folder))
+        if not os.path.exists(output_folder):
+            os.makedirs(output_folder)
+
+        required_fields = [NAME_FIELD, INFO_FIELD]
+        if export_image_layout:
+            required_fields.append(SHEET_FIELD)
+        self._ensure_required_fields(feature_layer, required_fields)
+
+        aprx = arcpy.mp.ArcGISProject("CURRENT")
+        standard_layouts = []
+        if export_layout_1:
+            standard_layouts.append(self._prepare_layout_context(aprx, LAYOUT_NAME_1))
+        if export_layout_2:
+            standard_layouts.append(self._prepare_layout_context(aprx, LAYOUT_NAME_2))
+
+        image_layout = None
+        if export_image_layout:
+            image_layout = self._prepare_layout_context(aprx, IMAGE_LAYOUT_NAME)
+
+        layouts = standard_layouts + ([image_layout] if image_layout else [])
+
+        feature_desc = arcpy.Describe(feature_layer)
+        oid_field = feature_desc.OIDFieldName
+        source_dataset = self._get_source_dataset(feature_desc)
+        field_list = [oid_field, NAME_FIELD, INFO_FIELD]
+        if export_image_layout:
+            field_list.append(SHEET_FIELD)
+        field_list.append("SHAPE@")
+        total_count = int(arcpy.management.GetCount(feature_layer).getOutput(0))
+        if total_count == 0:
+            raise arcpy.ExecuteError("输入图层当前没有可处理的图斑记录。")
+
+        records = self._read_feature_records(feature_layer, field_list, export_image_layout)
+        image_lookup = None
+        if export_image_layout:
+            image_lookup = self._build_image_lookup(image_folder)
+            self._validate_required_images(records, image_lookup)
+
+        processed = 0
+        skipped = 0
+
+        messages.addMessage("固定比例尺: 1:{0}".format(int(FIXED_SCALE)))
+        messages.addMessage("固定出图命名字段: {0}".format(NAME_FIELD))
+        messages.addMessage("固定信息字段: {0}".format(INFO_FIELD))
+        messages.addMessage("固定文本元素: {0}".format(TEXT_ELEMENT_NAME))
+        messages.addMessage("固定布局1: {0}".format(LAYOUT_NAME_1))
+        messages.addMessage("固定布局2: {0}".format(LAYOUT_NAME_2))
+        messages.addMessage("输出{0}: {1}".format(LAYOUT_NAME_1, "是" if export_layout_1 else "否"))
+        messages.addMessage("输出{0}: {1}".format(LAYOUT_NAME_2, "是" if export_layout_2 else "否"))
+        messages.addMessage("输出{0}: {1}".format(IMAGE_LAYOUT_NAME, "是" if export_image_layout else "否"))
+        if export_image_layout:
+            messages.addMessage("固定图幅名字段: {0}".format(SHEET_FIELD))
+            messages.addMessage("固定影像布局: {0}".format(IMAGE_LAYOUT_NAME))
+            messages.addMessage("影像文件夹: {0}".format(image_folder))
+        if selected_only:
+            messages.addMessage("当前按输入图层的现有记录处理；如果图层带选择集，则仅处理选中图斑。")
+        else:
+            messages.addMessage("当前按输入图层全部记录处理。")
+
+        export_layers = []
+        temp_layer_files = []
+        try:
+            for context in layouts:
+                temp_layer_file = self._build_temp_layer_file_path(context["layout"].name)
+                export_layer = self._add_temp_export_layer(
+                    context["target_map"],
+                    source_dataset,
+                    feature_layer,
+                    temp_layer_file,
+                    context["layout"].name,
+                    messages,
+                )
+                context["export_layer"] = export_layer
+                temp_layer_files.append(temp_layer_file)
+                export_layers.append((context["target_map"], export_layer))
+
+            oid_delimited = arcpy.AddFieldDelimiters(source_dataset, oid_field)
+
+            for record in records:
+                oid = record["oid"]
+                map_name = record["name"]
+                info_text = record["info"]
+                sheet_name = record["sheet"]
+                geom = record["geometry"]
+
+                if geom is None or self._is_empty_geometry(geom):
+                    arcpy.AddWarning("图斑几何为空，跳过 OID={0}".format(oid))
+                    skipped += 1
+                    continue
+
+                current_image_layer = None
+                try:
+                    feature_name = map_name if map_name not in (None, "") else oid
+                    for context in standard_layouts:
+                        context["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
+                        context["text_element"].text = "" if info_text in (None,) else u"{0}".format(info_text)
+
+                        export_geom = self._project_geometry_to_target(geom, context["target_sr"])
+                        safe_name = self._sanitize_filename(
+                            u"{0}_{1}".format(feature_name, context["layout"].name)
+                        )
+                        out_pdf = os.path.join(output_folder, safe_name + ".pdf")
+
+                        context["map_frame"].camera.setExtent(export_geom.extent)
+                        context["map_frame"].camera.scale = FIXED_SCALE
+
+                        context["layout"].exportToPDF(out_pdf, resolution=300)
+                        messages.addMessage("已输出: {0}".format(out_pdf))
+                        processed += 1
+
+                    if image_layout:
+                        image_layout["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
+                        image_layout["text_element"].text = "" if info_text in (None,) else u"{0}".format(info_text)
+
+                        image_path = image_lookup[self._normalize_sheet_key(sheet_name)]
+                        current_image_layer = self._add_temp_image_layer(
+                            image_layout["target_map"],
+                            image_layout["export_layer"],
+                            image_path,
+                        )
+                        image_extent = self._get_layer_extent(current_image_layer, image_path)
+                        image_extent = self._project_extent_to_target(image_extent, image_layout["target_sr"])
+
+                        safe_name = self._sanitize_filename(
+                            u"{0}_{1}".format(feature_name, image_layout["layout"].name)
+                        )
+                        out_pdf = os.path.join(output_folder, safe_name + ".pdf")
+
+                        image_layout["map_frame"].camera.setExtent(image_extent)
+                        image_layout["map_frame"].camera.scale = FIXED_SCALE
+
+                        image_layout["layout"].exportToPDF(out_pdf, resolution=300)
+                        messages.addMessage("已输出: {0}".format(out_pdf))
+                        processed += 1
+                except arcpy.ExecuteError:
+                    raise
+                except Exception as exc:
+                    arcpy.AddWarning("导出失败 OID={0} - {1}".format(oid, str(exc)))
+                    skipped += 1
+                finally:
+                    if current_image_layer is not None and image_layout is not None:
+                        self._remove_temp_export_layer(image_layout["target_map"], current_image_layer)
+        finally:
+            for context in layouts:
+                context["text_element"].text = context["original_text"]
+            for target_map, export_layer in export_layers:
+                self._remove_temp_export_layer(target_map, export_layer)
+            for temp_layer_file in temp_layer_files:
+                if temp_layer_file and os.path.exists(temp_layer_file):
+                    try:
+                        os.remove(temp_layer_file)
+                    except Exception:
+                        pass
+
+        messages.addMessage("处理完成。")
+        messages.addMessage("成功导出: {0}".format(processed))
+        messages.addMessage("跳过/失败: {0}".format(skipped))
+
+    def _prepare_layout_context(self, aprx, layout_name):
+        layout = self._find_layout(aprx, layout_name)
+        map_frame = self._find_single_mapframe(layout)
+        text_element = self._find_text_element(layout, TEXT_ELEMENT_NAME)
+        target_map = getattr(map_frame, "map", None)
+        if not target_map:
+            raise arcpy.ExecuteError("布局 {0} 中的地图框未关联地图。".format(layout.name))
+
+        return {
+            "layout": layout,
+            "map_frame": map_frame,
+            "text_element": text_element,
+            "target_map": target_map,
+            "target_sr": getattr(target_map, "spatialReference", None),
+            "original_text": text_element.text,
+            "export_layer": None,
+        }
+
+    def _update_enabled_parameters(self, parameters):
+        try:
+            parameters[4].enabled = self._parameter_as_bool(parameters[3], True)
+        except Exception:
+            return
+
+    def _read_feature_records(self, feature_layer, field_list, include_sheet):
+        records = []
+        with arcpy.da.SearchCursor(feature_layer, field_list) as cursor:
+            for row in cursor:
+                if include_sheet:
+                    oid, name, info, sheet, geom = row
+                else:
+                    oid, name, info, geom = row
+                    sheet = None
+
+                records.append(
+                    {
+                        "oid": oid,
+                        "name": name,
+                        "info": info,
+                        "sheet": sheet,
+                        "geometry": geom,
+                    }
+                )
+        return records
+
+    def _build_image_lookup(self, image_folder):
+        candidates = {}
+        for file_name in os.listdir(image_folder):
+            image_path = os.path.join(image_folder, file_name)
+            if not os.path.isfile(image_path):
+                continue
+
+            stem, ext = os.path.splitext(file_name)
+            if ext.lower() not in IMAGE_EXTENSIONS:
+                continue
+
+            key = self._normalize_sheet_key(stem)
+            candidates.setdefault(key, []).append(image_path)
+
+        duplicates = []
+        for key, paths in candidates.items():
+            if len(paths) > 1:
+                duplicates.append("{0}: {1}".format(key, "、".join([os.path.basename(path) for path in paths])))
+        if duplicates:
+            raise arcpy.ExecuteError(
+                "影像文件夹内存在重复图幅名，无法确定唯一影像: {0}".format("；".join(duplicates))
+            )
+
+        return dict((key, paths[0]) for key, paths in candidates.items())
+
+    def _validate_required_images(self, records, image_lookup):
+        missing = []
+        empty_oids = []
+        seen_missing = set()
+        for record in records:
+            sheet_name = record["sheet"]
+            if sheet_name in (None, "") or self._normalize_sheet_key(sheet_name) == "":
+                empty_oids.append(record["oid"])
+                continue
+
+            key = self._normalize_sheet_key(sheet_name)
+            if key not in image_lookup and key not in seen_missing:
+                missing.append(u"{0}".format(sheet_name))
+                seen_missing.add(key)
+
+        if empty_oids:
+            raise arcpy.ExecuteError(
+                "以下图斑的 {0} 为空，无法匹配影像: {1}".format(
+                    SHEET_FIELD, "、".join([u"{0}".format(oid) for oid in empty_oids])
+                )
+            )
+
+        if missing:
+            raise arcpy.ExecuteError(
+                "影像文件夹中未找到以下图幅名对应的 .tif/.tiff: {0}".format("、".join(missing))
+            )
+
+    def _find_layout(self, aprx, layout_name):
+        target = self._normalize_text(layout_name)
+        layouts = aprx.listLayouts()
+        for layout in layouts:
+            if self._normalize_text(layout.name) == target:
+                return layout
+
+        raise arcpy.ExecuteError(
+            "未找到布局: {0}。当前项目中的布局有: {1}".format(
+                layout_name, "、".join([layout.name for layout in layouts])
+            )
+        )
+
+    def _find_single_mapframe(self, layout):
+        mapframes = layout.listElements("MAPFRAME_ELEMENT")
+        if len(mapframes) == 1:
+            return mapframes[0]
+
+        if len(mapframes) == 0:
+            raise arcpy.ExecuteError("布局 {0} 中没有地图框元素。".format(layout.name))
+
+        available = []
+        for element in mapframes:
+            linked_map = getattr(element, "map", None)
+            linked_name = linked_map.name if linked_map else "无"
+            available.append("{0} (关联地图: {1})".format(element.name, linked_name))
+
+        raise arcpy.ExecuteError(
+            "布局 {0} 中存在多个地图框，工具无法自动判断，应先保留一个地图框。当前地图框有: {1}".format(
+                layout.name, "、".join(available)
+            )
+        )
+
+    def _find_text_element(self, layout, text_element_name):
+        target = self._normalize_text(text_element_name)
+        text_elements = layout.listElements("TEXT_ELEMENT")
+        for element in text_elements:
+            if self._normalize_text(element.name) == target:
+                return element
+
+        available = [element.name for element in text_elements]
+        raise arcpy.ExecuteError(
+            "布局 {0} 中未找到文本元素: {1}。当前文本元素有: {2}".format(
+                layout.name, text_element_name, "、".join(available)
+            )
+        )
+
+    def _ensure_required_fields(self, feature_layer, field_names):
+        existing = [field.name.upper() for field in arcpy.ListFields(feature_layer)]
+        missing = [name for name in field_names if name.upper() not in existing]
+        if missing:
+            raise arcpy.ExecuteError("输入图层缺少必要字段: {0}".format("、".join(missing)))
+
+    def _get_source_dataset(self, feature_desc):
+        catalog_path = getattr(feature_desc, "catalogPath", None)
+        if catalog_path:
+            return catalog_path
+
+        data_element = getattr(feature_desc, "dataElement", None)
+        if data_element and getattr(data_element, "catalogPath", None):
+            return data_element.catalogPath
+
+        raise arcpy.ExecuteError("无法识别输入图层的数据源路径。")
+
+    def _add_temp_export_layer(self, target_map, source_dataset, source_layer, temp_layer_file, symbol_name, messages):
+        temp_name = "__CODEx_Export_{0}__".format(self._sanitize_filename(symbol_name))
+
+        for lyr in target_map.listLayers():
+            if lyr.name == temp_name:
+                target_map.removeLayer(lyr)
+
+        try:
+            arcpy.management.SaveToLayerFile(source_layer, temp_layer_file, "RELATIVE")
+            layer_file = arcpy.mp.LayerFile(temp_layer_file)
+            added = target_map.addLayer(layer_file)
+            export_layer = added[0] if isinstance(added, list) else added
+        except Exception:
+            added = target_map.addDataFromPath(source_dataset)
+            export_layer = added[0] if isinstance(added, list) else added
+
+        export_layer.name = temp_name
+        self._apply_gallery_symbol(export_layer, symbol_name, messages)
+
+        all_layers = target_map.listLayers()
+        if len(all_layers) > 1:
+            for ref_layer in all_layers:
+                if ref_layer.name != temp_name:
+                    target_map.moveLayer(ref_layer, export_layer, "BEFORE")
+                    break
+
+        return export_layer
+
+    def _add_temp_image_layer(self, target_map, parcel_layer, image_path):
+        temp_prefix = "__CODEx_Image_"
+        for lyr in target_map.listLayers():
+            if lyr.name.startswith(temp_prefix):
+                target_map.removeLayer(lyr)
+
+        added = target_map.addDataFromPath(image_path)
+        image_layer = added[0] if isinstance(added, list) else added
+        image_layer.name = "{0}{1}__".format(temp_prefix, self._sanitize_filename(os.path.basename(image_path)))
+
+        try:
+            target_map.moveLayer(parcel_layer, image_layer, "AFTER")
+        except Exception:
+            pass
+
+        return image_layer
+
+    def _get_layer_extent(self, layer, data_path):
+        try:
+            extent = arcpy.Describe(layer).extent
+        except Exception:
+            extent = arcpy.Describe(data_path).extent
+
+        if extent is None:
+            raise arcpy.ExecuteError("无法获取影像范围: {0}".format(data_path))
+        return extent
+
+    def _build_temp_layer_file_path(self, layout_name):
+        scratch_folder = arcpy.env.scratchFolder or os.environ.get("TEMP") or os.getcwd()
+        if not os.path.exists(scratch_folder):
+            os.makedirs(scratch_folder)
+
+        safe_name = self._sanitize_filename(layout_name)
+        return os.path.join(scratch_folder, "__codex_export_layer_{0}.lyrx".format(safe_name))
+
+    def _apply_gallery_symbol(self, export_layer, symbol_name, messages):
+        try:
+            sym = export_layer.symbology
+            if not hasattr(sym, "renderer"):
+                return
+
+            if getattr(sym.renderer, "type", "") != "SimpleRenderer":
+                sym.updateRenderer("SimpleRenderer")
+
+            if hasattr(sym.renderer, "symbol"):
+                sym.renderer.symbol.applySymbolFromGallery(symbol_name)
+                export_layer.symbology = sym
+                messages.addMessage("已从收藏/样式库应用同名符号: {0}".format(symbol_name))
+        except Exception:
+            messages.addWarning("未能从收藏/样式库应用同名符号，继续使用图层原有符号。")
+
+    def _project_geometry_to_target(self, geom, target_sr):
+        if geom is None or not target_sr:
+            return geom
+
+        geom_sr = getattr(geom, "spatialReference", None)
+        if not geom_sr:
+            return geom
+
+        target_name = self._normalize_text(getattr(target_sr, "name", ""))
+        geom_name = self._normalize_text(getattr(geom_sr, "name", ""))
+        if target_name in ("", "unknown") or geom_name in ("", "unknown"):
+            return geom
+
+        geom_code = getattr(geom_sr, "factoryCode", None)
+        target_code = getattr(target_sr, "factoryCode", None)
+        if geom_code not in (None, 0) and target_code not in (None, 0) and geom_code == target_code:
+            return geom
+        if geom_name == target_name:
+            return geom
+
+        return geom.projectAs(target_sr)
+
+    def _project_extent_to_target(self, extent, target_sr):
+        if extent is None or not target_sr:
+            return extent
+
+        extent_sr = getattr(extent, "spatialReference", None)
+        if not extent_sr:
+            return extent
+
+        target_name = self._normalize_text(getattr(target_sr, "name", ""))
+        extent_name = self._normalize_text(getattr(extent_sr, "name", ""))
+        if target_name in ("", "unknown") or extent_name in ("", "unknown"):
+            return extent
+
+        extent_code = getattr(extent_sr, "factoryCode", None)
+        target_code = getattr(target_sr, "factoryCode", None)
+        if extent_code not in (None, 0) and target_code not in (None, 0) and extent_code == target_code:
+            return extent
+        if extent_name == target_name:
+            return extent
+
+        return extent.projectAs(target_sr)
+
+    def _remove_temp_export_layer(self, target_map, export_layer):
+        try:
+            target_map.removeLayer(export_layer)
+        except Exception:
+            pass
+
+    def _sanitize_filename(self, value):
+        text = u"{0}".format(value).strip()
+        invalid_chars = '<>:"/\\|?*'
+        for char in invalid_chars:
+            text = text.replace(char, "_")
+        return text.rstrip(".") or "未命名图件"
+
+    def _is_empty_geometry(self, geom):
+        try:
+            return int(getattr(geom, "pointCount", 0)) == 0 or int(getattr(geom, "partCount", 0)) == 0
+        except Exception:
+            return False
+
+    def _normalize_text(self, value):
+        return u"{0}".format(value).strip().lower()
+
+    def _normalize_sheet_key(self, value):
+        text = self._normalize_text(value)
+        stem, ext = os.path.splitext(text)
+        if ext.lower() in IMAGE_EXTENSIONS:
+            return stem
+        return text
+
+    def _as_bool(self, value_text):
+        return u"{0}".format(value_text).lower() == "true"
+
+    def _parameter_as_bool(self, parameter, default=False):
+        value_text = getattr(parameter, "valueAsText", None)
+        if value_text not in (None, ""):
+            return self._as_bool(value_text)
+
+        value = getattr(parameter, "value", None)
+        if value in (None, ""):
+            return default
+        return self._as_bool(value)
