@@ -4,8 +4,13 @@ import os
 import arcpy
 
 
-NAME_FIELD = "名称"
-INFO_FIELD = "信息"
+PROJECT_FIELD = "项目名称"
+DISTRICT_FIELD = "分区名称"
+COUNTY_FIELD = "县区名称"
+TOWN_FIELD = "乡镇名称"
+AREA_FIELD = "占地情况"
+NAME_FIELD = DISTRICT_FIELD
+TEXT_VALUE_FIELDS = [PROJECT_FIELD, DISTRICT_FIELD, COUNTY_FIELD, TOWN_FIELD, AREA_FIELD]
 SHEET_FIELD = "图幅名"
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
@@ -174,7 +179,7 @@ class CenterFeatureInLayout(object):
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
 
-        required_fields = [NAME_FIELD, INFO_FIELD]
+        required_fields = list(TEXT_VALUE_FIELDS)
         if export_image_layout:
             required_fields.append(SHEET_FIELD)
         self._ensure_required_fields(feature_layer, required_fields)
@@ -196,7 +201,7 @@ class CenterFeatureInLayout(object):
         feature_desc = arcpy.Describe(feature_layer)
         oid_field = feature_desc.OIDFieldName
         source_dataset = self._get_source_dataset(feature_desc)
-        field_list = [oid_field, NAME_FIELD, INFO_FIELD]
+        field_list = [oid_field] + list(TEXT_VALUE_FIELDS)
         if export_image_layout:
             field_list.append(SHEET_FIELD)
         field_list.append("SHAPE@")
@@ -215,7 +220,7 @@ class CenterFeatureInLayout(object):
 
         messages.addMessage("固定比例尺: 1:{0}".format(int(FIXED_SCALE)))
         messages.addMessage("固定出图命名字段: {0}".format(NAME_FIELD))
-        messages.addMessage("固定信息字段: {0}".format(INFO_FIELD))
+        messages.addMessage("固定气泡文本字段: {0}".format("、".join(TEXT_VALUE_FIELDS)))
         messages.addMessage("固定文本元素: {0}".format(TEXT_ELEMENT_NAME))
         messages.addMessage("固定布局1: {0}".format(LAYOUT_NAME_1))
         messages.addMessage("固定布局2: {0}".format(LAYOUT_NAME_2))
@@ -257,7 +262,6 @@ class CenterFeatureInLayout(object):
             for record in records:
                 oid = record["oid"]
                 map_name = record["name"]
-                info_text = record["info"]
                 sheet_name = record["sheet"]
                 geom = record["geometry"]
 
@@ -271,7 +275,7 @@ class CenterFeatureInLayout(object):
                     feature_name = map_name if map_name not in (None, "") else oid
                     for context in standard_layouts:
                         context["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
-                        context["text_element"].text = "" if info_text in (None,) else u"{0}".format(info_text)
+                        context["text_element"].text = self._build_bubble_text(record, context["layout"].name)
 
                         export_geom = self._project_geometry_to_target(geom, context["target_sr"])
                         safe_name = self._sanitize_filename(
@@ -288,7 +292,7 @@ class CenterFeatureInLayout(object):
 
                     if image_layout:
                         image_layout["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
-                        image_layout["text_element"].text = "" if info_text in (None,) else u"{0}".format(info_text)
+                        image_layout["text_element"].text = self._build_bubble_text(record, image_layout["layout"].name)
 
                         image_path = image_lookup[self._normalize_sheet_key(sheet_name)]
                         current_image_layer = self._add_temp_image_layer(
@@ -424,21 +428,66 @@ class CenterFeatureInLayout(object):
         with arcpy.da.SearchCursor(feature_layer, field_list) as cursor:
             for row in cursor:
                 if include_sheet:
-                    oid, name, info, sheet, geom = row
+                    oid, project_name, district_name, county_name, town_name, area_text, sheet, geom = row
                 else:
-                    oid, name, info, geom = row
+                    oid, project_name, district_name, county_name, town_name, area_text, geom = row
                     sheet = None
 
                 records.append(
                     {
                         "oid": oid,
-                        "name": name,
-                        "info": info,
+                        "name": district_name,
+                        "project_name": project_name,
+                        "district_name": district_name,
+                        "county_name": county_name,
+                        "town_name": town_name,
+                        "area_text": area_text,
                         "sheet": sheet,
                         "geometry": geom,
                     }
                 )
         return records
+
+    def _build_bubble_text(self, record, layout_name):
+        values = {
+            PROJECT_FIELD: record.get("project_name"),
+            DISTRICT_FIELD: record.get("district_name"),
+            COUNTY_FIELD: record.get("county_name"),
+            TOWN_FIELD: record.get("town_name"),
+            AREA_FIELD: record.get("area_text"),
+        }
+        empty_fields = []
+        for field_name, value in values.items():
+            if self._text_value_is_empty(value):
+                empty_fields.append(field_name)
+
+        if empty_fields:
+            raise arcpy.ExecuteError(
+                "OID={0} 的必需字段值为空: {1}".format(
+                    record.get("oid"),
+                    "、".join(empty_fields),
+                )
+            )
+
+        lines = [
+            "项目名称：{0}建设项目（{1}）".format(
+                self._format_text_value(values[PROJECT_FIELD]),
+                self._format_text_value(values[DISTRICT_FIELD]),
+            ),
+            "权  属：{0}{1}".format(
+                self._format_text_value(values[COUNTY_FIELD]),
+                self._format_text_value(values[TOWN_FIELD]),
+            ),
+            "面  积：{0}".format(self._format_text_value(values[AREA_FIELD])),
+            "（该项目不占用基本农田）",
+        ]
+
+        if layout_name == LAYOUT_NAME_1:
+            lines.append("（蓝线为项目占地位置）")
+        elif layout_name == LAYOUT_NAME_2:
+            lines.append("（红线为项目占地位置）")
+
+        return "\n".join(lines)
 
     def _build_image_lookup(self, image_folder):
         candidates = {}
@@ -1490,6 +1539,14 @@ class CenterFeatureInLayout(object):
         if ext.lower() in IMAGE_EXTENSIONS:
             return stem
         return text
+
+    def _text_value_is_empty(self, value):
+        if value is None:
+            return True
+        return u"{0}".format(value).strip() == ""
+
+    def _format_text_value(self, value):
+        return u"{0}".format(value).strip()
 
     def _as_bool(self, value_text):
         return u"{0}".format(value_text).lower() == "true"
