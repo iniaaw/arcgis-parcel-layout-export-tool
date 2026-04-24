@@ -93,6 +93,26 @@ class CenterFeatureInLayout(object):
         param_leader_wedge_width.value = 0.5
         params.append(param_leader_wedge_width)
 
+        param_bubble_clearance = arcpy.Parameter(
+            displayName="气泡避让距离厘米",
+            name="bubble_clearance_cm",
+            datatype="GPDouble",
+            parameterType="Optional",
+            direction="Input",
+        )
+        param_bubble_clearance.value = 2
+        params.append(param_bubble_clearance)
+
+        param_bubble_page_margin = arcpy.Parameter(
+            displayName="气泡页面留边厘米",
+            name="bubble_page_margin_cm",
+            datatype="GPDouble",
+            parameterType="Optional",
+            direction="Input",
+        )
+        param_bubble_page_margin.value = 0.5
+        params.append(param_bubble_page_margin)
+
         param_output_folder = arcpy.Parameter(
             displayName="输出文件夹",
             name="output_folder",
@@ -129,20 +149,28 @@ class CenterFeatureInLayout(object):
         export_image_layout = self._parameter_as_bool(parameters[3], True)
         image_folder = parameters[4].valueAsText
         leader_wedge_width_cm = 0.5
-        output_folder = parameters[6].valueAsText
-        selected_only = self._parameter_as_bool(parameters[7], True)
+        bubble_clearance_cm = 2.0
+        bubble_page_margin_cm = 0.5
+        output_folder = parameters[8].valueAsText
+        selected_only = self._parameter_as_bool(parameters[9], True)
 
         if not any([export_layout_1, export_layout_2, export_image_layout]):
             raise arcpy.ExecuteError("请至少勾选一个输出布局。")
 
         if export_image_layout:
             leader_wedge_width_cm = self._parameter_as_float(parameters[5], 0.5)
+            bubble_clearance_cm = self._parameter_as_float(parameters[6], 2.0)
+            bubble_page_margin_cm = self._parameter_as_float(parameters[7], 0.5)
             if not image_folder:
                 raise arcpy.ExecuteError("已勾选输出2024年现状图，请选择影像文件夹。")
             if not os.path.isdir(image_folder):
                 raise arcpy.ExecuteError("影像文件夹不存在: {0}".format(image_folder))
             if leader_wedge_width_cm <= 0:
                 raise arcpy.ExecuteError("牵引角底边宽度厘米必须大于 0。")
+            if bubble_clearance_cm < 0:
+                raise arcpy.ExecuteError("气泡避让距离厘米不能小于 0。")
+            if bubble_page_margin_cm < 0:
+                raise arcpy.ExecuteError("气泡页面留边厘米不能小于 0。")
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
 
@@ -199,6 +227,8 @@ class CenterFeatureInLayout(object):
             messages.addMessage("固定影像布局: {0}".format(IMAGE_LAYOUT_NAME))
             messages.addMessage("固定牵引角图形元素: {0}".format(LEADER_WEDGE_ELEMENT_NAME))
             messages.addMessage("牵引角底边宽度: {0} 厘米".format(leader_wedge_width_cm))
+            messages.addMessage("气泡避让距离: {0} 厘米".format(bubble_clearance_cm))
+            messages.addMessage("气泡页面留边: {0} 厘米".format(bubble_page_margin_cm))
             messages.addMessage("影像文件夹: {0}".format(image_folder))
         if selected_only:
             messages.addMessage("当前按输入图层的现有记录处理；如果图层带选择集，则仅处理选中图斑。")
@@ -284,6 +314,21 @@ class CenterFeatureInLayout(object):
                             messages,
                         )
                         if layout_point:
+                            parcel_radius = self._get_feature_layout_radius(
+                                geom,
+                                image_layout["target_sr"],
+                                image_layout["map_frame"],
+                                layout_point,
+                                messages,
+                            )
+                            self._position_text_around_feature(
+                                image_layout,
+                                layout_point,
+                                parcel_radius,
+                                bubble_clearance_cm,
+                                bubble_page_margin_cm,
+                                messages,
+                            )
                             self._update_leader_wedge(
                                 image_layout,
                                 layout_point,
@@ -369,6 +414,8 @@ class CenterFeatureInLayout(object):
         try:
             parameters[4].enabled = self._parameter_as_bool(parameters[3], True)
             parameters[5].enabled = self._parameter_as_bool(parameters[3], True)
+            parameters[6].enabled = self._parameter_as_bool(parameters[3], True)
+            parameters[7].enabled = self._parameter_as_bool(parameters[3], True)
         except Exception:
             return
 
@@ -760,6 +807,212 @@ class CenterFeatureInLayout(object):
 
         return False
 
+    def _get_feature_layout_radius(self, geom, target_sr, map_frame, center_point, messages):
+        target_geom = self._project_geometry_to_target(geom, target_sr)
+        if target_geom is None or center_point is None:
+            return 0.0
+
+        layout_points = []
+        for map_point in self._iter_geometry_points(target_geom):
+            layout_point = self._map_point_to_layout_point(map_frame, map_point, messages)
+            if layout_point is not None:
+                layout_points.append(layout_point)
+
+        if not layout_points:
+            try:
+                extent = target_geom.extent
+                corners = [
+                    arcpy.Point(extent.XMin, extent.YMin),
+                    arcpy.Point(extent.XMin, extent.YMax),
+                    arcpy.Point(extent.XMax, extent.YMin),
+                    arcpy.Point(extent.XMax, extent.YMax),
+                ]
+                for map_point in corners:
+                    layout_point = self._map_point_to_layout_point(map_frame, map_point, messages)
+                    if layout_point is not None:
+                        layout_points.append(layout_point)
+            except Exception:
+                pass
+
+        radius = 0.0
+        for layout_point in layout_points:
+            dx = float(layout_point.X) - float(center_point.X)
+            dy = float(layout_point.Y) - float(center_point.Y)
+            radius = max(radius, (dx * dx + dy * dy) ** 0.5)
+        return radius
+
+    def _iter_geometry_points(self, geometry):
+        if geometry is None:
+            return
+
+        try:
+            for part in geometry:
+                for point in part:
+                    if point is None:
+                        continue
+                    if hasattr(point, "X") and hasattr(point, "Y"):
+                        yield point
+                    else:
+                        try:
+                            for nested_point in point:
+                                if nested_point is not None and hasattr(nested_point, "X") and hasattr(nested_point, "Y"):
+                                    yield nested_point
+                        except Exception:
+                            pass
+        except Exception:
+            try:
+                point = getattr(geometry, "centroid", None)
+                if point is not None:
+                    yield point
+            except Exception:
+                return
+
+    def _position_text_around_feature(
+        self,
+        context,
+        parcel_layout_point,
+        parcel_radius,
+        clearance_cm,
+        margin_cm,
+        messages,
+    ):
+        text_element = context["text_element"]
+        text_position = self._choose_text_position(
+            context,
+            parcel_layout_point,
+            parcel_radius,
+            clearance_cm,
+            margin_cm,
+            messages,
+        )
+        if text_position is None:
+            return
+
+        self._set_element_lower_left(text_element, text_position[0], text_position[1])
+
+    def _choose_text_position(
+        self,
+        context,
+        parcel_layout_point,
+        parcel_radius,
+        clearance_cm,
+        margin_cm,
+        messages,
+    ):
+        bounds = self._get_layout_page_bounds(context["layout"], margin_cm, messages)
+        if bounds is None:
+            return None
+
+        min_x, min_y, max_x, max_y = bounds
+        text_element = context["text_element"]
+        text_width = max(float(getattr(text_element, "elementWidth", 0) or 0), 0.001)
+        text_height = max(float(getattr(text_element, "elementHeight", 0) or 0), 0.001)
+        clearance = self._centimeters_to_layout_units(context["layout"], clearance_cm)
+        page_center = arcpy.Point((min_x + max_x) / 2.0, (min_y + max_y) / 2.0)
+        preferred = self._normalize_vector(
+            float(page_center.X) - float(parcel_layout_point.X),
+            float(page_center.Y) - float(parcel_layout_point.Y),
+        )
+
+        directions = [preferred]
+        eight_directions = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+        ]
+        eight_directions = [self._normalize_vector(dx, dy) for dx, dy in eight_directions]
+        eight_directions.sort(key=lambda item: item[0] * preferred[0] + item[1] * preferred[1], reverse=True)
+        for direction in eight_directions:
+            if not self._same_direction(direction, preferred):
+                directions.append(direction)
+
+        first_left = None
+        first_bottom = None
+        for direction in directions:
+            left, bottom = self._text_lower_left_for_direction(
+                parcel_layout_point,
+                direction,
+                float(parcel_radius),
+                clearance,
+                text_width,
+                text_height,
+            )
+            if first_left is None:
+                first_left = left
+                first_bottom = bottom
+            if self._text_fits_bounds(left, bottom, text_width, text_height, bounds):
+                return left, bottom
+
+        self._add_warning(messages, "未找到完全满足避让和页面边界的气泡位置，已将气泡夹回页面范围内。")
+        return self._clamp_text_position(first_left, first_bottom, text_width, text_height, bounds)
+
+    def _get_layout_page_bounds(self, layout, margin_cm, messages):
+        try:
+            page_width = float(getattr(layout, "pageWidth", 0) or 0)
+            page_height = float(getattr(layout, "pageHeight", 0) or 0)
+        except Exception:
+            page_width = 0.0
+            page_height = 0.0
+
+        if page_width <= 0 or page_height <= 0:
+            self._add_warning(messages, "无法获取布局页面尺寸，已跳过气泡自动摆放。")
+            return None
+
+        margin = self._centimeters_to_layout_units(layout, margin_cm)
+        if margin * 2.0 >= page_width or margin * 2.0 >= page_height:
+            self._add_warning(messages, "气泡页面留边过大，已按 0 留边处理。")
+            margin = 0.0
+
+        return margin, margin, page_width - margin, page_height - margin
+
+    def _text_lower_left_for_direction(
+        self,
+        parcel_layout_point,
+        direction,
+        parcel_radius,
+        clearance,
+        text_width,
+        text_height,
+    ):
+        dx, dy = direction
+        half_projection = abs(dx) * text_width / 2.0 + abs(dy) * text_height / 2.0
+        distance = parcel_radius + clearance + half_projection
+        center_x = float(parcel_layout_point.X) + dx * distance
+        center_y = float(parcel_layout_point.Y) + dy * distance
+        return center_x - text_width / 2.0, center_y - text_height / 2.0
+
+    def _text_fits_bounds(self, left, bottom, width, height, bounds):
+        min_x, min_y, max_x, max_y = bounds
+        return left >= min_x and bottom >= min_y and left + width <= max_x and bottom + height <= max_y
+
+    def _clamp_text_position(self, left, bottom, width, height, bounds):
+        min_x, min_y, max_x, max_y = bounds
+        if max_x - min_x <= width:
+            clamped_left = min_x
+        else:
+            clamped_left = min(max(left, min_x), max_x - width)
+
+        if max_y - min_y <= height:
+            clamped_bottom = min_y
+        else:
+            clamped_bottom = min(max(bottom, min_y), max_y - height)
+
+        return clamped_left, clamped_bottom
+
+    def _normalize_vector(self, dx, dy):
+        length = (dx * dx + dy * dy) ** 0.5
+        if length == 0:
+            return 0.0, 1.0
+        return dx / length, dy / length
+
+    def _same_direction(self, first, second):
+        return abs(first[0] - second[0]) < 0.000001 and abs(first[1] - second[1]) < 0.000001
+
     def _update_leader_wedge(self, context, parcel_layout_point, wedge_width_cm, messages):
         leader_wedge = context.get("leader_wedge_element")
         if leader_wedge is None:
@@ -827,6 +1080,27 @@ class CenterFeatureInLayout(object):
             y -= height / 2.0
 
         return x, y
+
+    def _set_element_lower_left(self, element, left, bottom):
+        width = float(getattr(element, "elementWidth", 0) or 0)
+        height = float(getattr(element, "elementHeight", 0) or 0)
+        anchor = self._normalize_text(getattr(element, "anchor", ""))
+
+        x = float(left)
+        y = float(bottom)
+
+        if "right" in anchor:
+            x += width
+        elif "center" in anchor or "centre" in anchor:
+            x += width / 2.0
+
+        if "top" in anchor:
+            y += height
+        elif "center" in anchor or "centre" in anchor:
+            y += height / 2.0
+
+        element.elementPositionX = x
+        element.elementPositionY = y
 
     def _set_graphic_polygon_geometry(self, graphic_element, points):
         polygon_points = list(points) + [points[0]]
