@@ -182,7 +182,7 @@ class CenterFeatureInLayout(object):
         required_fields = list(TEXT_VALUE_FIELDS)
         if export_image_layout:
             required_fields.append(SHEET_FIELD)
-        self._ensure_required_fields(feature_layer, required_fields)
+        field_name_map = self._resolve_required_fields(feature_layer, required_fields)
 
         aprx = arcpy.mp.ArcGISProject("CURRENT")
         standard_layouts = []
@@ -201,9 +201,9 @@ class CenterFeatureInLayout(object):
         feature_desc = arcpy.Describe(feature_layer)
         oid_field = feature_desc.OIDFieldName
         source_dataset = self._get_source_dataset(feature_desc)
-        field_list = [oid_field] + list(TEXT_VALUE_FIELDS)
+        field_list = [oid_field] + [field_name_map[field_name] for field_name in TEXT_VALUE_FIELDS]
         if export_image_layout:
-            field_list.append(SHEET_FIELD)
+            field_list.append(field_name_map[SHEET_FIELD])
         field_list.append("SHAPE@")
         total_count = int(arcpy.management.GetCount(feature_layer).getOutput(0))
         if total_count == 0:
@@ -613,11 +613,49 @@ class CenterFeatureInLayout(object):
             )
         )
 
-    def _ensure_required_fields(self, feature_layer, field_names):
-        existing = [field.name.upper() for field in arcpy.ListFields(feature_layer)]
-        missing = [name for name in field_names if name.upper() not in existing]
+    def _resolve_required_fields(self, feature_layer, field_labels):
+        fields = arcpy.ListFields(feature_layer)
+        resolved = {}
+        missing = []
+        duplicated = []
+
+        for label in field_labels:
+            target = self._normalize_text(label)
+            matches = []
+            seen_names = set()
+            for field in fields:
+                field_name = getattr(field, "name", "")
+                alias_name = getattr(field, "aliasName", "")
+                if (
+                    self._normalize_text(field_name) == target
+                    or self._normalize_text(alias_name) == target
+                ):
+                    if field_name not in seen_names:
+                        matches.append(field)
+                        seen_names.add(field_name)
+
+            if not matches:
+                missing.append(label)
+            elif len(matches) > 1:
+                duplicated.append(
+                    "{0}: {1}".format(
+                        label,
+                        "、".join([getattr(field, "name", "") for field in matches]),
+                    )
+                )
+            else:
+                resolved[label] = getattr(matches[0], "name", label)
+
         if missing:
-            raise arcpy.ExecuteError("输入图层缺少必要字段: {0}".format("、".join(missing)))
+            raise arcpy.ExecuteError(
+                "输入图层缺少必要字段或字段别名: {0}".format("、".join(missing))
+            )
+        if duplicated:
+            raise arcpy.ExecuteError(
+                "输入图层存在重复字段名/别名，无法确定唯一字段: {0}".format("；".join(duplicated))
+            )
+
+        return resolved
 
     def _get_source_dataset(self, feature_desc):
         catalog_path = getattr(feature_desc, "catalogPath", None)
