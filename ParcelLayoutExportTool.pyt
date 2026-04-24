@@ -9,7 +9,6 @@ INFO_FIELD = "信息"
 SHEET_FIELD = "图幅名"
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
-CENTER_LABEL_ELEMENT_NAME = "图斑中心标注"
 LAYOUT_NAME_1 = "基本农田套合图"
 LAYOUT_NAME_2 = "三区三线分布图"
 IMAGE_LAYOUT_NAME = "2024年现状图"
@@ -83,15 +82,15 @@ class CenterFeatureInLayout(object):
         )
         params.append(param_image_folder)
 
-        param_center_label_offset = arcpy.Parameter(
-            displayName="中心标注上移距离厘米",
-            name="center_label_offset_cm",
+        param_callout_anchor_offset = arcpy.Parameter(
+            displayName="牵引线锚点上移距离厘米",
+            name="callout_anchor_offset_cm",
             datatype="GPDouble",
             parameterType="Optional",
             direction="Input",
         )
-        param_center_label_offset.value = 1
-        params.append(param_center_label_offset)
+        param_callout_anchor_offset.value = 1
+        params.append(param_callout_anchor_offset)
 
         param_output_folder = arcpy.Parameter(
             displayName="输出文件夹",
@@ -128,7 +127,7 @@ class CenterFeatureInLayout(object):
         export_layout_2 = self._parameter_as_bool(parameters[2], True)
         export_image_layout = self._parameter_as_bool(parameters[3], True)
         image_folder = parameters[4].valueAsText
-        center_label_offset_cm = 1.0
+        callout_anchor_offset_cm = 1.0
         output_folder = parameters[6].valueAsText
         selected_only = self._parameter_as_bool(parameters[7], True)
 
@@ -136,13 +135,13 @@ class CenterFeatureInLayout(object):
             raise arcpy.ExecuteError("请至少勾选一个输出布局。")
 
         if export_image_layout:
-            center_label_offset_cm = self._parameter_as_float(parameters[5], 1)
+            callout_anchor_offset_cm = self._parameter_as_float(parameters[5], 1)
             if not image_folder:
                 raise arcpy.ExecuteError("已勾选输出2024年现状图，请选择影像文件夹。")
             if not os.path.isdir(image_folder):
                 raise arcpy.ExecuteError("影像文件夹不存在: {0}".format(image_folder))
-            if center_label_offset_cm < 0:
-                raise arcpy.ExecuteError("中心标注上移距离厘米不能小于 0。")
+            if callout_anchor_offset_cm < 0:
+                raise arcpy.ExecuteError("牵引线锚点上移距离厘米不能小于 0。")
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
 
@@ -161,7 +160,6 @@ class CenterFeatureInLayout(object):
         image_layout = None
         if export_image_layout:
             image_layout = self._prepare_layout_context(aprx, IMAGE_LAYOUT_NAME)
-            self._prepare_center_label_context(image_layout)
 
         layouts = standard_layouts + ([image_layout] if image_layout else [])
 
@@ -197,8 +195,7 @@ class CenterFeatureInLayout(object):
         if export_image_layout:
             messages.addMessage("固定图幅名字段: {0}".format(SHEET_FIELD))
             messages.addMessage("固定影像布局: {0}".format(IMAGE_LAYOUT_NAME))
-            messages.addMessage("固定中心标注文本元素: {0}".format(CENTER_LABEL_ELEMENT_NAME))
-            messages.addMessage("中心标注上移距离: {0} 厘米".format(center_label_offset_cm))
+            messages.addMessage("牵引线锚点上移距离: {0} 厘米".format(callout_anchor_offset_cm))
             messages.addMessage("影像文件夹: {0}".format(image_folder))
         if selected_only:
             messages.addMessage("当前按输入图层的现有记录处理；如果图层带选择集，则仅处理选中图斑。")
@@ -258,7 +255,7 @@ class CenterFeatureInLayout(object):
 
                     if image_layout:
                         image_layout["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
-                        image_layout["text_element"].text = ""
+                        image_layout["text_element"].text = "" if info_text in (None,) else u"{0}".format(info_text)
 
                         image_path = image_lookup[self._normalize_sheet_key(sheet_name)]
                         current_image_layer = self._add_temp_image_layer(
@@ -284,15 +281,12 @@ class CenterFeatureInLayout(object):
                             messages,
                         )
                         if layout_point:
-                            self._position_center_label(
+                            self._reset_text_callout_anchor(
                                 image_layout,
                                 layout_point,
-                                info_text,
-                                center_label_offset_cm,
+                                callout_anchor_offset_cm,
                                 messages,
                             )
-                        else:
-                            image_layout["center_label_element"].text = ""
 
                         image_layout["layout"].exportToPDF(out_pdf, resolution=300)
                         messages.addMessage("已输出: {0}".format(out_pdf))
@@ -308,8 +302,11 @@ class CenterFeatureInLayout(object):
         finally:
             for context in layouts:
                 context["text_element"].text = context["original_text"]
-                if context.get("center_label_element") is not None:
-                    context["center_label_element"].text = ""
+                try:
+                    context["text_element"].elementPositionX = context["original_text_x"]
+                    context["text_element"].elementPositionY = context["original_text_y"]
+                except Exception:
+                    pass
             for target_map, export_layer in export_layers:
                 self._remove_temp_export_layer(target_map, export_layer)
             for temp_layer_file in temp_layer_files:
@@ -338,35 +335,10 @@ class CenterFeatureInLayout(object):
             "target_map": target_map,
             "target_sr": getattr(target_map, "spatialReference", None),
             "original_text": text_element.text,
+            "original_text_x": text_element.elementPositionX,
+            "original_text_y": text_element.elementPositionY,
             "export_layer": None,
-            "center_label_element": None,
         }
-
-    def _prepare_center_label_context(self, context):
-        context["center_label_element"] = self._find_text_element(
-            context["layout"],
-            CENTER_LABEL_ELEMENT_NAME,
-        )
-
-    def _position_center_label(self, context, layout_point, info_text, offset_cm, messages):
-        center_label = context.get("center_label_element")
-        if center_label is None:
-            self._add_warning(messages, "未找到图斑中心标注文本元素，已跳过中心标注更新。")
-            return
-
-        try:
-            center_label.setAnchor("BOTTOM_LEFT_CORNER")
-        except Exception:
-            pass
-
-        try:
-            offset_units = self._centimeters_to_layout_units(context["layout"], offset_cm)
-            center_label.text = "" if info_text in (None,) else u"{0}".format(info_text)
-            center_label.elementPositionX = layout_point.X
-            center_label.elementPositionY = layout_point.Y + offset_units
-        except Exception as exc:
-            center_label.text = ""
-            self._add_warning(messages, "更新图斑中心标注位置失败，已继续出图: {0}".format(str(exc)))
 
     def _centimeters_to_layout_units(self, layout, centimeters):
         units = self._normalize_text(getattr(layout, "pageUnits", ""))
@@ -751,6 +723,120 @@ class CenterFeatureInLayout(object):
             except Exception:
                 pass
 
+        return False
+
+    def _reset_text_callout_anchor(self, context, layout_point, offset_cm, messages):
+        text_element = context["text_element"]
+        original_x = context["original_text_x"]
+        original_y = context["original_text_y"]
+
+        try:
+            text_element.setAnchor("BOTTOM_LEFT_CORNER")
+        except Exception:
+            pass
+
+        try:
+            offset_units = self._centimeters_to_layout_units(context["layout"], offset_cm)
+            self._set_text_callout_enabled(text_element, False, messages, warn_if_missing=False)
+
+            text_element.elementPositionX = layout_point.X
+            text_element.elementPositionY = layout_point.Y + offset_units
+
+            enabled = self._set_text_callout_enabled(text_element, True, messages, warn_if_missing=True)
+            text_element.elementPositionX = original_x
+            text_element.elementPositionY = original_y
+
+            if not enabled:
+                self._add_warning(messages, "未能重新开启动态标志文本牵引线，文本仍会导出。")
+        except Exception as exc:
+            try:
+                text_element.elementPositionX = original_x
+                text_element.elementPositionY = original_y
+            except Exception:
+                pass
+            self._add_warning(messages, "重置动态标志文本牵引线锚点失败，已继续出图: {0}".format(str(exc)))
+
+    def _set_text_callout_enabled(self, text_element, enabled, messages, warn_if_missing=True):
+        try:
+            text_cim = text_element.getDefinition("V3")
+            callouts = []
+            self._collect_callout_objects(text_cim, callouts, set())
+
+            updated = False
+            for callout in callouts:
+                if self._set_callout_enabled_attributes(callout, enabled, set()):
+                    updated = True
+
+            if updated:
+                text_element.setDefinition(text_cim)
+            elif warn_if_missing:
+                self._add_warning(messages, "未找到动态标志文本可写的牵引线开关。")
+
+            return updated
+        except Exception as exc:
+            if warn_if_missing:
+                self._add_warning(messages, "设置动态标志文本牵引线开关失败: {0}".format(str(exc)))
+            return False
+
+    def _set_callout_enabled_attributes(self, obj, enabled, visited):
+        if obj is None or isinstance(obj, (str, int, float)):
+            return False
+
+        obj_id = id(obj)
+        if obj_id in visited:
+            return False
+        visited.add(obj_id)
+
+        updated = False
+        if isinstance(obj, list):
+            for item in obj:
+                if self._set_callout_enabled_attributes(item, enabled, visited):
+                    updated = True
+            return updated
+
+        if isinstance(obj, tuple):
+            return False
+
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if self._is_callout_enabled_attr(key) and isinstance(value, bool):
+                    obj[key] = enabled
+                    updated = True
+                elif self._set_callout_enabled_attributes(value, enabled, visited):
+                    updated = True
+            return updated
+
+        if isinstance(obj, bool):
+            return False
+
+        for attr_name in self._iter_public_attrs(obj):
+            try:
+                value = getattr(obj, attr_name)
+            except Exception:
+                continue
+
+            if self._is_callout_enabled_attr(attr_name) and isinstance(value, bool):
+                try:
+                    setattr(obj, attr_name, enabled)
+                    updated = True
+                    continue
+                except Exception:
+                    pass
+
+            if self._set_callout_enabled_attributes(value, enabled, visited):
+                updated = True
+
+        return updated
+
+    def _is_callout_enabled_attr(self, attr_name):
+        name = self._normalize_text(attr_name)
+        action_words = ("visible", "enabled", "show", "use", "draw", "display")
+        if "leader" in name and any(word in name for word in action_words):
+            return True
+        if "callout" in name and any(word in name for word in action_words):
+            return True
+        if name in ("showleader", "showleaderline", "leaderlinevisible", "useleaderline"):
+            return True
         return False
 
     def _update_text_callout_leader(self, text_element, layout_point, messages):
