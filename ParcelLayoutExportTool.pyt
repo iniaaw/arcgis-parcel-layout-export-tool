@@ -259,6 +259,18 @@ class CenterFeatureInLayout(object):
 
                         image_layout["map_frame"].camera.setExtent(image_extent)
                         image_layout["map_frame"].camera.scale = FIXED_SCALE
+                        anchor_point = self._get_feature_anchor_point(geom, image_layout["target_sr"])
+                        layout_point = self._map_point_to_layout_point(
+                            image_layout["map_frame"],
+                            anchor_point,
+                            messages,
+                        )
+                        if layout_point:
+                            self._update_text_callout_leader(
+                                image_layout["text_element"],
+                                layout_point,
+                                messages,
+                            )
 
                         image_layout["layout"].exportToPDF(out_pdf, resolution=300)
                         messages.addMessage("已输出: {0}".format(out_pdf))
@@ -614,6 +626,234 @@ class CenterFeatureInLayout(object):
             return geom
 
         return geom.projectAs(target_sr)
+
+    def _get_feature_anchor_point(self, geom, target_sr):
+        target_geom = self._project_geometry_to_target(geom, target_sr)
+        if target_geom is None:
+            return None
+
+        anchor_point = getattr(target_geom, "centroid", None)
+        if anchor_point is None:
+            anchor_point = getattr(target_geom, "labelPoint", None)
+
+        return anchor_point
+
+    def _map_point_to_layout_point(self, map_frame, map_point, messages):
+        if map_point is None:
+            messages.addWarning("无法计算图斑中心点，跳过牵引线更新。")
+            return None
+
+        if self._map_frame_is_rotated(map_frame):
+            messages.addWarning("2024年现状图地图框存在旋转，跳过牵引线更新以避免位置错误。")
+            return None
+
+        try:
+            map_frame.setAnchor("BOTTOM_LEFT_CORNER")
+        except Exception:
+            pass
+
+        try:
+            extent = map_frame.camera.getExtent()
+            extent_width = float(extent.XMax - extent.XMin)
+            extent_height = float(extent.YMax - extent.YMin)
+            if extent_width == 0 or extent_height == 0:
+                messages.addWarning("地图框范围无效，跳过牵引线更新。")
+                return None
+
+            x_ratio = (float(map_point.X) - float(extent.XMin)) / extent_width
+            y_ratio = (float(map_point.Y) - float(extent.YMin)) / extent_height
+            page_x = float(map_frame.elementPositionX) + x_ratio * float(map_frame.elementWidth)
+            page_y = float(map_frame.elementPositionY) + y_ratio * float(map_frame.elementHeight)
+            return arcpy.Point(page_x, page_y)
+        except Exception as exc:
+            messages.addWarning("计算图斑中心页面位置失败，跳过牵引线更新: {0}".format(str(exc)))
+            return None
+
+    def _map_frame_is_rotated(self, map_frame):
+        for attr_name in ("elementRotation",):
+            try:
+                if abs(float(getattr(map_frame, attr_name, 0) or 0)) > 0.000001:
+                    return True
+            except Exception:
+                pass
+
+        for attr_name in ("heading", "rotation"):
+            try:
+                if abs(float(getattr(map_frame.camera, attr_name, 0) or 0)) > 0.000001:
+                    return True
+            except Exception:
+                pass
+
+        return False
+
+    def _update_text_callout_leader(self, text_element, layout_point, messages):
+        try:
+            text_cim = text_element.getDefinition("V3")
+            updated = self._update_callout_object_points(text_cim, layout_point.X, layout_point.Y)
+            if updated:
+                text_element.setDefinition(text_cim)
+            else:
+                messages.addWarning("未找到动态标志文本可写的牵引线锚点，已跳过牵引线更新。")
+        except Exception as exc:
+            messages.addWarning("更新动态标志文本牵引线失败，已继续出图: {0}".format(str(exc)))
+
+    def _update_callout_object_points(self, obj, x, y):
+        visited = set()
+        callouts = []
+        self._collect_callout_objects(obj, callouts, visited)
+
+        updated = False
+        for callout in callouts:
+            if self._update_leader_point_attributes(callout, x, y, set()):
+                updated = True
+
+        return updated
+
+    def _collect_callout_objects(self, obj, callouts, visited):
+        if obj is None or isinstance(obj, (str, int, float, bool)):
+            return
+
+        obj_id = id(obj)
+        if obj_id in visited:
+            return
+        visited.add(obj_id)
+
+        if isinstance(obj, (list, tuple)):
+            for item in obj:
+                self._collect_callout_objects(item, callouts, visited)
+            return
+
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if "callout" in self._normalize_text(key):
+                    callouts.append(value)
+                self._collect_callout_objects(value, callouts, visited)
+            return
+
+        class_name = obj.__class__.__name__
+        if "callout" in self._normalize_text(class_name):
+            callouts.append(obj)
+
+        for attr_name in self._iter_public_attrs(obj):
+            try:
+                value = getattr(obj, attr_name)
+            except Exception:
+                continue
+
+            if "callout" in self._normalize_text(attr_name):
+                callouts.append(value)
+            self._collect_callout_objects(value, callouts, visited)
+
+    def _update_leader_point_attributes(self, obj, x, y, visited):
+        if obj is None or isinstance(obj, (str, int, float, bool)):
+            return False
+
+        obj_id = id(obj)
+        if obj_id in visited:
+            return False
+        visited.add(obj_id)
+
+        updated = False
+        if isinstance(obj, list):
+            for item in obj:
+                if self._update_leader_point_attributes(item, x, y, visited):
+                    updated = True
+            return updated
+
+        if isinstance(obj, tuple):
+            return False
+
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if self._is_leader_point_attr(key) and self._is_point_like(value):
+                    obj[key] = self._set_point_like(value, x, y)
+                    updated = True
+                elif self._update_leader_point_attributes(value, x, y, visited):
+                    updated = True
+            return updated
+
+        for attr_name in self._iter_public_attrs(obj):
+            try:
+                value = getattr(obj, attr_name)
+            except Exception:
+                continue
+
+            if self._is_leader_point_attr(attr_name) and self._is_point_like(value):
+                try:
+                    setattr(obj, attr_name, self._set_point_like(value, x, y))
+                    updated = True
+                    continue
+                except Exception:
+                    pass
+
+            if self._update_leader_point_attributes(value, x, y, visited):
+                updated = True
+
+        return updated
+
+    def _is_leader_point_attr(self, attr_name):
+        name = self._normalize_text(attr_name)
+        if "leader" in name and ("point" in name or "anchor" in name or "location" in name):
+            return True
+        if "callout" in name and ("point" in name or "anchor" in name):
+            return True
+        if name in ("anchorpoint", "leaderanchor", "leaderlineanchorpoint"):
+            return True
+        return False
+
+    def _is_point_like(self, value):
+        if value is None:
+            return False
+        if isinstance(value, dict):
+            return True
+        if isinstance(value, (list, tuple)):
+            return len(value) >= 2
+        return (
+            (hasattr(value, "X") and hasattr(value, "Y"))
+            or (hasattr(value, "x") and hasattr(value, "y"))
+        )
+
+    def _set_point_like(self, value, x, y):
+        if value is None:
+            return arcpy.Point(x, y)
+
+        if isinstance(value, dict):
+            if "X" in value or "Y" in value:
+                value["X"] = x
+                value["Y"] = y
+            else:
+                value["x"] = x
+                value["y"] = y
+            return value
+
+        if isinstance(value, list):
+            value[0] = x
+            value[1] = y
+            return value
+
+        if hasattr(value, "X") and hasattr(value, "Y"):
+            value.X = x
+            value.Y = y
+            return value
+
+        if hasattr(value, "x") and hasattr(value, "y"):
+            value.x = x
+            value.y = y
+            return value
+
+        return arcpy.Point(x, y)
+
+    def _iter_public_attrs(self, obj):
+        for attr_name in dir(obj):
+            if attr_name.startswith("_"):
+                continue
+            try:
+                value = getattr(obj, attr_name)
+            except Exception:
+                continue
+            if callable(value):
+                continue
+            yield attr_name
 
     def _project_extent_to_target(self, extent, target_sr):
         if extent is None or not target_sr:
