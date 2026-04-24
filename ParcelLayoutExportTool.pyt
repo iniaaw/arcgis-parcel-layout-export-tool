@@ -483,9 +483,9 @@ class CenterFeatureInLayout(object):
         ]
 
         if layout_name == LAYOUT_NAME_1:
-            lines.append("（蓝线为项目占地位置）")
+            lines[-1] += "（蓝线为项目占地位置）"
         elif layout_name == LAYOUT_NAME_2:
-            lines.append("（红线为项目占地位置）")
+            lines[-1] += "（红线为项目占地位置）"
 
         return "\n".join(lines)
 
