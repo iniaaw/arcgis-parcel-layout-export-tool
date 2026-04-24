@@ -44,7 +44,7 @@ class CenterFeatureInLayout(object):
         params.append(param_feature_layer)
 
         param_export_layout_1 = arcpy.Parameter(
-            displayName="输出基本农田套",
+            displayName="输出基本农田套合图",
             name="export_layout_1",
             datatype="GPBoolean",
             parameterType="Optional",
