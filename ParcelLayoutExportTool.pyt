@@ -552,7 +552,7 @@ class CenterFeatureInLayout(object):
             pass
 
         if not applied:
-            messages.addWarning("未能自动设置影像背景透明，影像可能仍显示黑边。")
+            self._add_warning(messages, "未能自动设置影像背景透明，影像可能仍显示黑边。")
 
     def _transparent_cim_color(self, color):
         if color is None:
@@ -603,7 +603,7 @@ class CenterFeatureInLayout(object):
                 export_layer.symbology = sym
                 messages.addMessage("已从收藏/样式库应用同名符号: {0}".format(symbol_name))
         except Exception:
-            messages.addWarning("未能从收藏/样式库应用同名符号，继续使用图层原有符号。")
+            self._add_warning(messages, "未能从收藏/样式库应用同名符号，继续使用图层原有符号。")
 
     def _project_geometry_to_target(self, geom, target_sr):
         if geom is None or not target_sr:
@@ -640,11 +640,11 @@ class CenterFeatureInLayout(object):
 
     def _map_point_to_layout_point(self, map_frame, map_point, messages):
         if map_point is None:
-            messages.addWarning("无法计算图斑中心点，跳过牵引线更新。")
+            self._add_warning(messages, "无法计算图斑中心点，跳过牵引线更新。")
             return None
 
         if self._map_frame_is_rotated(map_frame):
-            messages.addWarning("2024年现状图地图框存在旋转，跳过牵引线更新以避免位置错误。")
+            self._add_warning(messages, "2024年现状图地图框存在旋转，跳过牵引线更新以避免位置错误。")
             return None
 
         try:
@@ -657,7 +657,7 @@ class CenterFeatureInLayout(object):
             extent_width = float(extent.XMax - extent.XMin)
             extent_height = float(extent.YMax - extent.YMin)
             if extent_width == 0 or extent_height == 0:
-                messages.addWarning("地图框范围无效，跳过牵引线更新。")
+                self._add_warning(messages, "地图框范围无效，跳过牵引线更新。")
                 return None
 
             x_ratio = (float(map_point.X) - float(extent.XMin)) / extent_width
@@ -666,7 +666,7 @@ class CenterFeatureInLayout(object):
             page_y = float(map_frame.elementPositionY) + y_ratio * float(map_frame.elementHeight)
             return arcpy.Point(page_x, page_y)
         except Exception as exc:
-            messages.addWarning("计算图斑中心页面位置失败，跳过牵引线更新: {0}".format(str(exc)))
+            self._add_warning(messages, "计算图斑中心页面位置失败，跳过牵引线更新: {0}".format(str(exc)))
             return None
 
     def _map_frame_is_rotated(self, map_frame):
@@ -693,9 +693,9 @@ class CenterFeatureInLayout(object):
             if updated:
                 text_element.setDefinition(text_cim)
             else:
-                messages.addWarning("未找到动态标志文本可写的牵引线锚点，已跳过牵引线更新。")
+                self._add_warning(messages, "未找到动态标志文本可写的牵引线锚点，已跳过牵引线更新。")
         except Exception as exc:
-            messages.addWarning("更新动态标志文本牵引线失败，已继续出图: {0}".format(str(exc)))
+            self._add_warning(messages, "更新动态标志文本牵引线失败，已继续出图: {0}".format(str(exc)))
 
     def _update_callout_object_points(self, obj, x, y):
         visited = set()
@@ -854,6 +854,24 @@ class CenterFeatureInLayout(object):
             if callable(value):
                 continue
             yield attr_name
+
+    def _add_warning(self, messages, text):
+        try:
+            arcpy.AddWarning(text)
+            return
+        except Exception:
+            pass
+
+        try:
+            messages.addWarningMessage(text)
+            return
+        except Exception:
+            pass
+
+        try:
+            messages.addMessage("警告: {0}".format(text))
+        except Exception:
+            pass
 
     def _project_extent_to_target(self, extent, target_sr):
         if extent is None or not target_sr:
