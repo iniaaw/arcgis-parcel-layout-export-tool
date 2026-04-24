@@ -83,16 +83,6 @@ class CenterFeatureInLayout(object):
         )
         params.append(param_image_folder)
 
-        param_leader_text_offset = arcpy.Parameter(
-            displayName="牵引线文本端下移距离厘米",
-            name="leader_text_offset_cm",
-            datatype="GPDouble",
-            parameterType="Optional",
-            direction="Input",
-        )
-        param_leader_text_offset.value = 1
-        params.append(param_leader_text_offset)
-
         param_output_folder = arcpy.Parameter(
             displayName="输出文件夹",
             name="output_folder",
@@ -128,21 +118,17 @@ class CenterFeatureInLayout(object):
         export_layout_2 = self._parameter_as_bool(parameters[2], True)
         export_image_layout = self._parameter_as_bool(parameters[3], True)
         image_folder = parameters[4].valueAsText
-        leader_text_offset_cm = 1.0
-        output_folder = parameters[6].valueAsText
-        selected_only = self._parameter_as_bool(parameters[7], True)
+        output_folder = parameters[5].valueAsText
+        selected_only = self._parameter_as_bool(parameters[6], True)
 
         if not any([export_layout_1, export_layout_2, export_image_layout]):
             raise arcpy.ExecuteError("请至少勾选一个输出布局。")
 
         if export_image_layout:
-            leader_text_offset_cm = self._parameter_as_float(parameters[5], 1)
             if not image_folder:
                 raise arcpy.ExecuteError("已勾选输出2024年现状图，请选择影像文件夹。")
             if not os.path.isdir(image_folder):
                 raise arcpy.ExecuteError("影像文件夹不存在: {0}".format(image_folder))
-            if leader_text_offset_cm < 0:
-                raise arcpy.ExecuteError("牵引线文本端下移距离厘米不能小于 0。")
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
 
@@ -198,7 +184,7 @@ class CenterFeatureInLayout(object):
             messages.addMessage("固定图幅名字段: {0}".format(SHEET_FIELD))
             messages.addMessage("固定影像布局: {0}".format(IMAGE_LAYOUT_NAME))
             messages.addMessage("固定牵引线图形元素: {0}".format(LEADER_LINE_ELEMENT_NAME))
-            messages.addMessage("牵引线文本端下移距离: {0} 厘米".format(leader_text_offset_cm))
+            messages.addMessage("牵引线文本端: 动态标志文本中心")
             messages.addMessage("影像文件夹: {0}".format(image_folder))
         if selected_only:
             messages.addMessage("当前按输入图层的现有记录处理；如果图层带选择集，则仅处理选中图斑。")
@@ -287,7 +273,6 @@ class CenterFeatureInLayout(object):
                             self._update_leader_line(
                                 image_layout,
                                 layout_point,
-                                leader_text_offset_cm,
                                 messages,
                             )
 
@@ -368,7 +353,6 @@ class CenterFeatureInLayout(object):
     def _update_enabled_parameters(self, parameters):
         try:
             parameters[4].enabled = self._parameter_as_bool(parameters[3], True)
-            parameters[5].enabled = self._parameter_as_bool(parameters[3], True)
         except Exception:
             return
 
@@ -760,28 +744,25 @@ class CenterFeatureInLayout(object):
 
         return False
 
-    def _update_leader_line(self, context, parcel_layout_point, text_offset_cm, messages):
+    def _update_leader_line(self, context, parcel_layout_point, messages):
         leader_line = context.get("leader_line_element")
         if leader_line is None:
             self._add_warning(messages, "未找到动态标志牵引线，已跳过牵引线更新。")
             return
 
         try:
-            text_point = self._get_text_leader_attach_point(
-                context["layout"],
-                context["text_element"],
-                text_offset_cm,
-            )
+            text_point = self._get_text_center_point(context["text_element"])
             if not self._set_graphic_line_geometry(leader_line, text_point, parcel_layout_point):
                 self._set_graphic_line_bounds(leader_line, text_point, parcel_layout_point)
                 self._add_warning(messages, "未能直接写入牵引线几何，已用线元素边界近似更新。")
         except Exception as exc:
             self._add_warning(messages, "更新动态标志牵引线失败，已继续出图: {0}".format(str(exc)))
 
-    def _get_text_leader_attach_point(self, layout, text_element, offset_cm):
+    def _get_text_center_point(self, text_element):
         left, bottom = self._get_element_lower_left(text_element)
-        offset_units = self._centimeters_to_layout_units(layout, offset_cm)
-        return arcpy.Point(left, bottom - offset_units)
+        width = float(getattr(text_element, "elementWidth", 0) or 0)
+        height = float(getattr(text_element, "elementHeight", 0) or 0)
+        return arcpy.Point(left + width / 2.0, bottom + height / 2.0)
 
     def _get_element_lower_left(self, element):
         x = float(element.elementPositionX)
