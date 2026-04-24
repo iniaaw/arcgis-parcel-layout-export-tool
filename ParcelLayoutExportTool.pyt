@@ -9,6 +9,7 @@ INFO_FIELD = "信息"
 SHEET_FIELD = "图幅名"
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
+CENTER_LABEL_ELEMENT_NAME = "图斑中心标注"
 LAYOUT_NAME_1 = "基本农田套合图"
 LAYOUT_NAME_2 = "三区三线分布图"
 IMAGE_LAYOUT_NAME = "2024年现状图"
@@ -82,6 +83,16 @@ class CenterFeatureInLayout(object):
         )
         params.append(param_image_folder)
 
+        param_center_label_offset = arcpy.Parameter(
+            displayName="中心标注上移距离厘米",
+            name="center_label_offset_cm",
+            datatype="GPDouble",
+            parameterType="Optional",
+            direction="Input",
+        )
+        param_center_label_offset.value = 1
+        params.append(param_center_label_offset)
+
         param_output_folder = arcpy.Parameter(
             displayName="输出文件夹",
             name="output_folder",
@@ -117,17 +128,21 @@ class CenterFeatureInLayout(object):
         export_layout_2 = self._parameter_as_bool(parameters[2], True)
         export_image_layout = self._parameter_as_bool(parameters[3], True)
         image_folder = parameters[4].valueAsText
-        output_folder = parameters[5].valueAsText
-        selected_only = self._parameter_as_bool(parameters[6], True)
+        center_label_offset_cm = 1.0
+        output_folder = parameters[6].valueAsText
+        selected_only = self._parameter_as_bool(parameters[7], True)
 
         if not any([export_layout_1, export_layout_2, export_image_layout]):
             raise arcpy.ExecuteError("请至少勾选一个输出布局。")
 
         if export_image_layout:
+            center_label_offset_cm = self._parameter_as_float(parameters[5], 1)
             if not image_folder:
                 raise arcpy.ExecuteError("已勾选输出2024年现状图，请选择影像文件夹。")
             if not os.path.isdir(image_folder):
                 raise arcpy.ExecuteError("影像文件夹不存在: {0}".format(image_folder))
+            if center_label_offset_cm < 0:
+                raise arcpy.ExecuteError("中心标注上移距离厘米不能小于 0。")
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
 
@@ -146,6 +161,7 @@ class CenterFeatureInLayout(object):
         image_layout = None
         if export_image_layout:
             image_layout = self._prepare_layout_context(aprx, IMAGE_LAYOUT_NAME)
+            self._prepare_center_label_context(image_layout)
 
         layouts = standard_layouts + ([image_layout] if image_layout else [])
 
@@ -181,6 +197,8 @@ class CenterFeatureInLayout(object):
         if export_image_layout:
             messages.addMessage("固定图幅名字段: {0}".format(SHEET_FIELD))
             messages.addMessage("固定影像布局: {0}".format(IMAGE_LAYOUT_NAME))
+            messages.addMessage("固定中心标注文本元素: {0}".format(CENTER_LABEL_ELEMENT_NAME))
+            messages.addMessage("中心标注上移距离: {0} 厘米".format(center_label_offset_cm))
             messages.addMessage("影像文件夹: {0}".format(image_folder))
         if selected_only:
             messages.addMessage("当前按输入图层的现有记录处理；如果图层带选择集，则仅处理选中图斑。")
@@ -240,7 +258,7 @@ class CenterFeatureInLayout(object):
 
                     if image_layout:
                         image_layout["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
-                        image_layout["text_element"].text = "" if info_text in (None,) else u"{0}".format(info_text)
+                        image_layout["text_element"].text = ""
 
                         image_path = image_lookup[self._normalize_sheet_key(sheet_name)]
                         current_image_layer = self._add_temp_image_layer(
@@ -266,11 +284,15 @@ class CenterFeatureInLayout(object):
                             messages,
                         )
                         if layout_point:
-                            self._update_text_callout_leader(
-                                image_layout["text_element"],
+                            self._position_center_label(
+                                image_layout,
                                 layout_point,
+                                info_text,
+                                center_label_offset_cm,
                                 messages,
                             )
+                        else:
+                            image_layout["center_label_element"].text = ""
 
                         image_layout["layout"].exportToPDF(out_pdf, resolution=300)
                         messages.addMessage("已输出: {0}".format(out_pdf))
@@ -286,6 +308,8 @@ class CenterFeatureInLayout(object):
         finally:
             for context in layouts:
                 context["text_element"].text = context["original_text"]
+                if context.get("center_label_element") is not None:
+                    context["center_label_element"].text = ""
             for target_map, export_layer in export_layers:
                 self._remove_temp_export_layer(target_map, export_layer)
             for temp_layer_file in temp_layer_files:
@@ -315,11 +339,54 @@ class CenterFeatureInLayout(object):
             "target_sr": getattr(target_map, "spatialReference", None),
             "original_text": text_element.text,
             "export_layer": None,
+            "center_label_element": None,
         }
+
+    def _prepare_center_label_context(self, context):
+        context["center_label_element"] = self._find_text_element(
+            context["layout"],
+            CENTER_LABEL_ELEMENT_NAME,
+        )
+
+    def _position_center_label(self, context, layout_point, info_text, offset_cm, messages):
+        center_label = context.get("center_label_element")
+        if center_label is None:
+            self._add_warning(messages, "未找到图斑中心标注文本元素，已跳过中心标注更新。")
+            return
+
+        try:
+            center_label.setAnchor("BOTTOM_LEFT_CORNER")
+        except Exception:
+            pass
+
+        try:
+            offset_units = self._centimeters_to_layout_units(context["layout"], offset_cm)
+            center_label.text = "" if info_text in (None,) else u"{0}".format(info_text)
+            center_label.elementPositionX = layout_point.X
+            center_label.elementPositionY = layout_point.Y + offset_units
+        except Exception as exc:
+            center_label.text = ""
+            self._add_warning(messages, "更新图斑中心标注位置失败，已继续出图: {0}".format(str(exc)))
+
+    def _centimeters_to_layout_units(self, layout, centimeters):
+        units = self._normalize_text(getattr(layout, "pageUnits", ""))
+        value = float(centimeters)
+
+        if "millimeter" in units or units in ("毫米", "mm"):
+            return value * 10.0
+        if "inch" in units or units in ("英寸", "in"):
+            return value / 2.54
+        if "point" in units or units in ("点", "pt"):
+            return value / 2.54 * 72.0
+        if "meter" in units and "centi" not in units:
+            return value / 100.0
+
+        return value
 
     def _update_enabled_parameters(self, parameters):
         try:
             parameters[4].enabled = self._parameter_as_bool(parameters[3], True)
+            parameters[5].enabled = self._parameter_as_bool(parameters[3], True)
         except Exception:
             return
 
@@ -936,3 +1003,16 @@ class CenterFeatureInLayout(object):
         if value in (None, ""):
             return default
         return self._as_bool(value)
+
+    def _parameter_as_float(self, parameter, default=0.0):
+        value_text = getattr(parameter, "valueAsText", None)
+        if value_text in (None, ""):
+            value_text = getattr(parameter, "value", None)
+
+        if value_text in (None, ""):
+            return float(default)
+
+        try:
+            return float(value_text)
+        except Exception:
+            raise arcpy.ExecuteError("参数 {0} 必须是数字。".format(parameter.displayName))
