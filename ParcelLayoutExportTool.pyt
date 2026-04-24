@@ -9,6 +9,7 @@ INFO_FIELD = "信息"
 SHEET_FIELD = "图幅名"
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
+LEADER_LINE_ELEMENT_NAME = "动态标志牵引线"
 LAYOUT_NAME_1 = "基本农田套合图"
 LAYOUT_NAME_2 = "三区三线分布图"
 IMAGE_LAYOUT_NAME = "2024年现状图"
@@ -82,15 +83,15 @@ class CenterFeatureInLayout(object):
         )
         params.append(param_image_folder)
 
-        param_callout_anchor_offset = arcpy.Parameter(
-            displayName="牵引线锚点上移距离厘米",
-            name="callout_anchor_offset_cm",
+        param_leader_text_offset = arcpy.Parameter(
+            displayName="牵引线文本端下移距离厘米",
+            name="leader_text_offset_cm",
             datatype="GPDouble",
             parameterType="Optional",
             direction="Input",
         )
-        param_callout_anchor_offset.value = 1
-        params.append(param_callout_anchor_offset)
+        param_leader_text_offset.value = 1
+        params.append(param_leader_text_offset)
 
         param_output_folder = arcpy.Parameter(
             displayName="输出文件夹",
@@ -127,7 +128,7 @@ class CenterFeatureInLayout(object):
         export_layout_2 = self._parameter_as_bool(parameters[2], True)
         export_image_layout = self._parameter_as_bool(parameters[3], True)
         image_folder = parameters[4].valueAsText
-        callout_anchor_offset_cm = 1.0
+        leader_text_offset_cm = 1.0
         output_folder = parameters[6].valueAsText
         selected_only = self._parameter_as_bool(parameters[7], True)
 
@@ -135,13 +136,13 @@ class CenterFeatureInLayout(object):
             raise arcpy.ExecuteError("请至少勾选一个输出布局。")
 
         if export_image_layout:
-            callout_anchor_offset_cm = self._parameter_as_float(parameters[5], 1)
+            leader_text_offset_cm = self._parameter_as_float(parameters[5], 1)
             if not image_folder:
                 raise arcpy.ExecuteError("已勾选输出2024年现状图，请选择影像文件夹。")
             if not os.path.isdir(image_folder):
                 raise arcpy.ExecuteError("影像文件夹不存在: {0}".format(image_folder))
-            if callout_anchor_offset_cm < 0:
-                raise arcpy.ExecuteError("牵引线锚点上移距离厘米不能小于 0。")
+            if leader_text_offset_cm < 0:
+                raise arcpy.ExecuteError("牵引线文本端下移距离厘米不能小于 0。")
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
 
@@ -160,6 +161,7 @@ class CenterFeatureInLayout(object):
         image_layout = None
         if export_image_layout:
             image_layout = self._prepare_layout_context(aprx, IMAGE_LAYOUT_NAME)
+            self._prepare_leader_line_context(image_layout)
 
         layouts = standard_layouts + ([image_layout] if image_layout else [])
 
@@ -195,7 +197,8 @@ class CenterFeatureInLayout(object):
         if export_image_layout:
             messages.addMessage("固定图幅名字段: {0}".format(SHEET_FIELD))
             messages.addMessage("固定影像布局: {0}".format(IMAGE_LAYOUT_NAME))
-            messages.addMessage("牵引线锚点上移距离: {0} 厘米".format(callout_anchor_offset_cm))
+            messages.addMessage("固定牵引线图形元素: {0}".format(LEADER_LINE_ELEMENT_NAME))
+            messages.addMessage("牵引线文本端下移距离: {0} 厘米".format(leader_text_offset_cm))
             messages.addMessage("影像文件夹: {0}".format(image_folder))
         if selected_only:
             messages.addMessage("当前按输入图层的现有记录处理；如果图层带选择集，则仅处理选中图斑。")
@@ -281,10 +284,10 @@ class CenterFeatureInLayout(object):
                             messages,
                         )
                         if layout_point:
-                            self._reset_text_callout_anchor(
+                            self._update_leader_line(
                                 image_layout,
                                 layout_point,
-                                callout_anchor_offset_cm,
+                                leader_text_offset_cm,
                                 messages,
                             )
 
@@ -338,7 +341,14 @@ class CenterFeatureInLayout(object):
             "original_text_x": text_element.elementPositionX,
             "original_text_y": text_element.elementPositionY,
             "export_layer": None,
+            "leader_line_element": None,
         }
+
+    def _prepare_leader_line_context(self, context):
+        context["leader_line_element"] = self._find_graphic_element(
+            context["layout"],
+            LEADER_LINE_ELEMENT_NAME,
+        )
 
     def _centimeters_to_layout_units(self, layout, centimeters):
         units = self._normalize_text(getattr(layout, "pageUnits", ""))
@@ -479,6 +489,31 @@ class CenterFeatureInLayout(object):
         raise arcpy.ExecuteError(
             "布局 {0} 中未找到文本元素: {1}。当前文本元素有: {2}".format(
                 layout.name, text_element_name, "、".join(available)
+            )
+        )
+
+    def _find_graphic_element(self, layout, graphic_element_name):
+        target = self._normalize_text(graphic_element_name)
+        graphic_elements = layout.listElements("GRAPHIC_ELEMENT")
+        matches = []
+        for element in graphic_elements:
+            if self._normalize_text(element.name) == target:
+                matches.append(element)
+
+        if len(matches) == 1:
+            return matches[0]
+
+        available = [element.name for element in graphic_elements]
+        if len(matches) == 0:
+            raise arcpy.ExecuteError(
+                "布局 {0} 中未找到图形元素: {1}。当前图形元素有: {2}".format(
+                    layout.name, graphic_element_name, "、".join(available)
+                )
+            )
+
+        raise arcpy.ExecuteError(
+            "布局 {0} 中存在多个名为 {1} 的图形元素，请只保留一个。".format(
+                layout.name, graphic_element_name
             )
         )
 
@@ -724,6 +759,82 @@ class CenterFeatureInLayout(object):
                 pass
 
         return False
+
+    def _update_leader_line(self, context, parcel_layout_point, text_offset_cm, messages):
+        leader_line = context.get("leader_line_element")
+        if leader_line is None:
+            self._add_warning(messages, "未找到动态标志牵引线，已跳过牵引线更新。")
+            return
+
+        try:
+            text_point = self._get_text_leader_attach_point(
+                context["layout"],
+                context["text_element"],
+                text_offset_cm,
+            )
+            if not self._set_graphic_line_geometry(leader_line, text_point, parcel_layout_point):
+                self._set_graphic_line_bounds(leader_line, text_point, parcel_layout_point)
+                self._add_warning(messages, "未能直接写入牵引线几何，已用线元素边界近似更新。")
+        except Exception as exc:
+            self._add_warning(messages, "更新动态标志牵引线失败，已继续出图: {0}".format(str(exc)))
+
+    def _get_text_leader_attach_point(self, layout, text_element, offset_cm):
+        left, bottom = self._get_element_lower_left(text_element)
+        offset_units = self._centimeters_to_layout_units(layout, offset_cm)
+        return arcpy.Point(left, bottom - offset_units)
+
+    def _get_element_lower_left(self, element):
+        x = float(element.elementPositionX)
+        y = float(element.elementPositionY)
+        width = float(getattr(element, "elementWidth", 0) or 0)
+        height = float(getattr(element, "elementHeight", 0) or 0)
+        anchor = self._normalize_text(getattr(element, "anchor", ""))
+
+        if "right" in anchor:
+            x -= width
+        elif "center" in anchor or "centre" in anchor:
+            x -= width / 2.0
+
+        if "top" in anchor:
+            y -= height
+        elif "center" in anchor or "centre" in anchor:
+            y -= height / 2.0
+
+        return x, y
+
+    def _set_graphic_line_geometry(self, leader_line, start_point, end_point):
+        line_geometry = arcpy.Polyline(arcpy.Array([start_point, end_point]))
+        line_cim = leader_line.getDefinition("V3")
+        graphic = getattr(line_cim, "graphic", None)
+        if graphic is None:
+            return False
+
+        for attr_name in ("geometry", "polyline", "line", "shape"):
+            if hasattr(graphic, attr_name):
+                try:
+                    setattr(graphic, attr_name, line_geometry)
+                    leader_line.setDefinition(line_cim)
+                    return True
+                except Exception:
+                    pass
+
+        return False
+
+    def _set_graphic_line_bounds(self, leader_line, start_point, end_point):
+        min_x = min(float(start_point.X), float(end_point.X))
+        min_y = min(float(start_point.Y), float(end_point.Y))
+        width = abs(float(end_point.X) - float(start_point.X))
+        height = abs(float(end_point.Y) - float(start_point.Y))
+
+        try:
+            leader_line.setAnchor("BOTTOM_LEFT_CORNER")
+        except Exception:
+            pass
+
+        leader_line.elementPositionX = min_x
+        leader_line.elementPositionY = min_y
+        leader_line.elementWidth = width if width > 0 else 0.001
+        leader_line.elementHeight = height if height > 0 else 0.001
 
     def _reset_text_callout_anchor(self, context, layout_point, offset_cm, messages):
         text_element = context["text_element"]
