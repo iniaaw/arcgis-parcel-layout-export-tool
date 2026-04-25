@@ -14,6 +14,7 @@ TEXT_VALUE_FIELDS = [PROJECT_FIELD, DISTRICT_FIELD, COUNTY_FIELD, TOWN_FIELD, AR
 SHEET_FIELD = "图幅名"
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
+TEXT_BACKGROUND_ELEMENT_NAME = "动态标志文本背景框"
 LEADER_WEDGE_ELEMENT_NAME = "动态标志牵引角"
 LAYOUT_NAME_1 = "基本农田套合图"
 LAYOUT_NAME_2 = "三区三线分布图"
@@ -195,6 +196,7 @@ class CenterFeatureInLayout(object):
         if export_image_layout:
             image_layout = self._prepare_layout_context(aprx, IMAGE_LAYOUT_NAME)
             self._prepare_leader_line_context(image_layout)
+            self._prepare_bubble_background_context(image_layout)
 
         layouts = standard_layouts + ([image_layout] if image_layout else [])
 
@@ -230,6 +232,7 @@ class CenterFeatureInLayout(object):
         if export_image_layout:
             messages.addMessage("固定图幅名字段: {0}".format(SHEET_FIELD))
             messages.addMessage("固定影像布局: {0}".format(IMAGE_LAYOUT_NAME))
+            messages.addMessage("固定背景文本元素: {0}".format(TEXT_BACKGROUND_ELEMENT_NAME))
             messages.addMessage("固定牵引角图形元素: {0}".format(LEADER_WEDGE_ELEMENT_NAME))
             messages.addMessage("牵引角底边宽度: {0} 厘米".format(leader_wedge_width_cm))
             messages.addMessage("气泡避让距离: {0} 厘米".format(bubble_clearance_cm))
@@ -292,7 +295,9 @@ class CenterFeatureInLayout(object):
 
                     if image_layout:
                         image_layout["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
-                        image_layout["text_element"].text = self._build_bubble_text(record, image_layout["layout"].name)
+                        bubble_text = self._build_bubble_text(record, image_layout["layout"].name)
+                        image_layout["text_element"].text = bubble_text
+                        image_layout["background_text_element"].text = bubble_text
 
                         image_path = image_lookup[self._normalize_sheet_key(sheet_name)]
                         current_image_layer = self._add_temp_image_layer(
@@ -333,12 +338,15 @@ class CenterFeatureInLayout(object):
                                 bubble_page_margin_cm,
                                 messages,
                             )
+                            self._sync_background_text_to_foreground(image_layout)
                             self._update_leader_wedge(
                                 image_layout,
                                 layout_point,
                                 leader_wedge_width_cm,
                                 messages,
                             )
+                        else:
+                            self._sync_background_text_to_foreground(image_layout)
 
                         image_layout["layout"].exportToPDF(out_pdf, resolution=300)
                         messages.addMessage("已输出: {0}".format(out_pdf))
@@ -359,6 +367,14 @@ class CenterFeatureInLayout(object):
                     context["text_element"].elementPositionY = context["original_text_y"]
                 except Exception:
                     pass
+                background_text = context.get("background_text_element")
+                if background_text is not None:
+                    background_text.text = context["original_background_text"]
+                    try:
+                        background_text.elementPositionX = context["original_background_text_x"]
+                        background_text.elementPositionY = context["original_background_text_y"]
+                    except Exception:
+                        pass
             for target_map, export_layer in export_layers:
                 self._remove_temp_export_layer(target_map, export_layer)
             for temp_layer_file in temp_layer_files:
@@ -391,6 +407,7 @@ class CenterFeatureInLayout(object):
             "original_text_y": text_element.elementPositionY,
             "export_layer": None,
             "leader_wedge_element": None,
+            "background_text_element": None,
         }
 
     def _prepare_leader_line_context(self, context):
@@ -398,6 +415,16 @@ class CenterFeatureInLayout(object):
             context["layout"],
             LEADER_WEDGE_ELEMENT_NAME,
         )
+
+    def _prepare_bubble_background_context(self, context):
+        background_text = self._find_text_element(
+            context["layout"],
+            TEXT_BACKGROUND_ELEMENT_NAME,
+        )
+        context["background_text_element"] = background_text
+        context["original_background_text"] = background_text.text
+        context["original_background_text_x"] = background_text.elementPositionX
+        context["original_background_text_y"] = background_text.elementPositionY
 
     def _centimeters_to_layout_units(self, layout, centimeters):
         units = self._normalize_text(getattr(layout, "pageUnits", ""))
@@ -977,6 +1004,14 @@ class CenterFeatureInLayout(object):
 
         self._set_element_lower_left(text_element, text_position[0], text_position[1])
 
+    def _sync_background_text_to_foreground(self, context):
+        background_text = context.get("background_text_element")
+        if background_text is None:
+            return
+
+        foreground_center = self._get_text_center_point(context["text_element"])
+        self._set_element_center_point(background_text, foreground_center)
+
     def _choose_text_position(
         self,
         context,
@@ -1188,6 +1223,13 @@ class CenterFeatureInLayout(object):
 
         element.elementPositionX = x
         element.elementPositionY = y
+
+    def _set_element_center_point(self, element, center_point):
+        width = float(getattr(element, "elementWidth", 0) or 0)
+        height = float(getattr(element, "elementHeight", 0) or 0)
+        left = float(center_point.X) - width / 2.0
+        bottom = float(center_point.Y) - height / 2.0
+        self._set_element_lower_left(element, left, bottom)
 
     def _set_graphic_polygon_geometry(self, graphic_element, points):
         polygon_points = list(points) + [points[0]]
