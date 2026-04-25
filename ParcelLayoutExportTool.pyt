@@ -696,9 +696,32 @@ class CenterFeatureInLayout(object):
         lines = []
         start = 0
         while start < len(value):
-            lines.append(value[start:start + max_chars])
-            start += max_chars
+            end = self._adjust_wrap_end_for_number(value, start, start + max_chars)
+            lines.append(value[start:end])
+            start = end
         return lines
+
+    def _adjust_wrap_end_for_number(self, text, start, end):
+        if end >= len(text):
+            return len(text)
+
+        if not (self._is_number_char(text[end - 1]) and self._is_number_char(text[end])):
+            return end
+
+        adjusted_end = end - 1
+        while adjusted_end > start and self._is_number_char(text[adjusted_end - 1]):
+            adjusted_end -= 1
+
+        if adjusted_end > start:
+            return adjusted_end
+
+        adjusted_end = end
+        while adjusted_end < len(text) and self._is_number_char(text[adjusted_end]):
+            adjusted_end += 1
+        return adjusted_end
+
+    def _is_number_char(self, value):
+        return value.isdigit() or value in (".", ",")
 
     def _wrap_area_line(self, text, reference_chars, wrap_chars):
         value = u"{0}".format(text)
