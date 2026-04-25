@@ -25,7 +25,7 @@ SHEET_FIELD = "图幅名"
 GROUP_ID_FIELD = "GROUP_ID"
 GROUP_NAME_FIELD = "GROUP_NAME"
 SQUARE_METERS_PER_HECTARE = 10000.0
-AREA_LINE_MAX_CHARS = 35
+AREA_LINE_WRAP_CHARS = 38
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
 TEXT_BACKGROUND_ELEMENT_NAME = "动态标志文本背景框"
@@ -640,11 +640,13 @@ class CenterFeatureInLayout(object):
                 )
             )
 
+        project_line = "项目名称：{0}建设项目（{1}）".format(
+            self._format_text_value(values[PROJECT_FIELD]),
+            self._format_text_value(values[DISTRICT_FIELD]),
+        )
+        area_line = "面  积：{0}".format(self._build_area_summary_text(record))
         lines = [
-            "项目名称：{0}建设项目（{1}）".format(
-                self._format_text_value(values[PROJECT_FIELD]),
-                self._format_text_value(values[DISTRICT_FIELD]),
-            ),
+            project_line,
             "权  属：{0}{1}{2}".format(
                 self._format_text_value(values[COUNTY_FIELD]),
                 self._format_text_value(values[TOWN_FIELD]),
@@ -652,9 +654,10 @@ class CenterFeatureInLayout(object):
             ),
         ]
         lines.extend(
-            self._wrap_text_line(
-                "面  积：{0}".format(self._build_area_summary_text(record)),
-                AREA_LINE_MAX_CHARS,
+            self._wrap_area_line(
+                area_line,
+                len(project_line),
+                AREA_LINE_WRAP_CHARS,
             )
         )
         lines.append("（该项目不占用基本农田）")
@@ -696,6 +699,12 @@ class CenterFeatureInLayout(object):
             lines.append(value[start:start + max_chars])
             start += max_chars
         return lines
+
+    def _wrap_area_line(self, text, reference_chars, wrap_chars):
+        value = u"{0}".format(text)
+        if len(value) <= int(reference_chars):
+            return [value]
+        return self._wrap_text_line(value, wrap_chars)
 
     def _build_image_lookup(self, image_folder):
         candidates = {}
