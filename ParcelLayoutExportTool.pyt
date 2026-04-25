@@ -25,6 +25,7 @@ SHEET_FIELD = "图幅名"
 GROUP_ID_FIELD = "GROUP_ID"
 GROUP_NAME_FIELD = "GROUP_NAME"
 SQUARE_METERS_PER_HECTARE = 10000.0
+AREA_LINE_MAX_CHARS = 35
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
 TEXT_BACKGROUND_ELEMENT_NAME = "动态标志文本背景框"
@@ -649,9 +650,14 @@ class CenterFeatureInLayout(object):
                 self._format_text_value(values[TOWN_FIELD]),
                 self._format_text_value(values[VILLAGE_FIELD]),
             ),
-            "面  积：{0}".format(self._build_area_summary_text(record)),
-            "（该项目不占用基本农田）",
         ]
+        lines.extend(
+            self._wrap_text_line(
+                "面  积：{0}".format(self._build_area_summary_text(record)),
+                AREA_LINE_MAX_CHARS,
+            )
+        )
+        lines.append("（该项目不占用基本农田）")
 
         if layout_name == LAYOUT_NAME_1:
             lines[-1] += "（蓝线为项目占地位置）"
@@ -678,6 +684,18 @@ class CenterFeatureInLayout(object):
     def _format_area_number(self, value):
         text = "{0:.4f}".format(float(value))
         return text.rstrip("0").rstrip(".")
+
+    def _wrap_text_line(self, text, max_chars):
+        value = u"{0}".format(text)
+        if max_chars <= 0 or len(value) <= max_chars:
+            return [value]
+
+        lines = []
+        start = 0
+        while start < len(value):
+            lines.append(value[start:start + max_chars])
+            start += max_chars
+        return lines
 
     def _build_image_lookup(self, image_folder):
         candidates = {}
