@@ -8,10 +8,13 @@ PROJECT_FIELD = "项目名称"
 DISTRICT_FIELD = "分区名称"
 COUNTY_FIELD = "县区名称"
 TOWN_FIELD = "乡镇名称"
-AREA_FIELD = "占地情况"
+AREA_VALUE_FIELD = "面积"
+LAND_TYPE_FIELD = "地类名称"
 NAME_FIELD = DISTRICT_FIELD
-TEXT_VALUE_FIELDS = [PROJECT_FIELD, DISTRICT_FIELD, COUNTY_FIELD, TOWN_FIELD, AREA_FIELD]
+TEXT_VALUE_FIELDS = [PROJECT_FIELD, DISTRICT_FIELD, COUNTY_FIELD, TOWN_FIELD, AREA_VALUE_FIELD, LAND_TYPE_FIELD]
 SHEET_FIELD = "图幅名"
+GROUP_ID_FIELD = "GROUP_ID"
+GROUP_NAME_FIELD = "GROUP_NAME"
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
 TEXT_BACKGROUND_ELEMENT_NAME = "动态标志文本背景框"
@@ -33,7 +36,7 @@ class CenterFeatureInLayout(object):
     def __init__(self):
         self.label = "图斑固定比例尺多布局出图"
         self.description = (
-            "在当前 ArcGIS Pro 项目中按勾选布局批量导出 PDF，"
+            "在当前 ArcGIS Pro 项目中按勾选布局批量导出 JPG，"
             "支持两个图斑居中布局和固定 2024 年现状图影像布局。"
         )
         self.canRunInBackground = False
@@ -202,7 +205,6 @@ class CenterFeatureInLayout(object):
 
         feature_desc = arcpy.Describe(feature_layer)
         oid_field = feature_desc.OIDFieldName
-        source_dataset = self._get_source_dataset(feature_desc)
         field_list = [oid_field] + [field_name_map[field_name] for field_name in TEXT_VALUE_FIELDS]
         if export_image_layout:
             field_list.append(field_name_map[SHEET_FIELD])
@@ -212,10 +214,11 @@ class CenterFeatureInLayout(object):
             raise arcpy.ExecuteError("输入图层当前没有可处理的图斑记录。")
 
         records = self._read_feature_records(feature_layer, field_list, export_image_layout)
+        group_records = self._build_group_records(records, export_image_layout)
         image_lookup = None
         if export_image_layout:
             image_lookup = self._build_image_lookup(image_folder)
-            self._validate_required_images(records, image_lookup)
+            self._validate_required_images(group_records, image_lookup)
 
         processed = 0
         skipped = 0
@@ -244,57 +247,59 @@ class CenterFeatureInLayout(object):
             messages.addMessage("当前按输入图层全部记录处理。")
 
         export_layers = []
-        temp_layer_files = []
+        temp_data_paths = []
         try:
+            merged_feature_class = self._create_merged_group_feature_class(
+                group_records,
+                feature_desc,
+            )
+            temp_data_paths.append(merged_feature_class)
+
             for context in layouts:
-                temp_layer_file = self._build_temp_layer_file_path(context["layout"].name)
-                export_layer = self._add_temp_export_layer(
+                export_layer = self._add_temp_merged_export_layer(
                     context["target_map"],
-                    source_dataset,
-                    feature_layer,
-                    temp_layer_file,
+                    merged_feature_class,
                     context["layout"].name,
                     messages,
                 )
                 context["export_layer"] = export_layer
-                temp_layer_files.append(temp_layer_file)
                 export_layers.append((context["target_map"], export_layer))
 
-            oid_delimited = arcpy.AddFieldDelimiters(source_dataset, oid_field)
+            group_id_delimited = arcpy.AddFieldDelimiters(merged_feature_class, GROUP_ID_FIELD)
 
-            for record in records:
-                oid = record["oid"]
+            for record in group_records:
+                group_id = record["group_id"]
                 map_name = record["name"]
                 sheet_name = record["sheet"]
                 geom = record["geometry"]
 
                 if geom is None or self._is_empty_geometry(geom):
-                    arcpy.AddWarning("图斑几何为空，跳过 OID={0}".format(oid))
+                    arcpy.AddWarning("分区合并几何为空，跳过 {0}".format(map_name))
                     skipped += 1
                     continue
 
                 current_image_layer = None
                 try:
-                    feature_name = map_name if map_name not in (None, "") else oid
+                    feature_name = map_name if map_name not in (None, "") else group_id
                     for context in standard_layouts:
-                        context["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
+                        context["export_layer"].definitionQuery = "{0} = {1}".format(group_id_delimited, group_id)
                         context["text_element"].text = self._build_bubble_text(record, context["layout"].name)
 
                         export_geom = self._project_geometry_to_target(geom, context["target_sr"])
                         safe_name = self._sanitize_filename(
                             u"{0}_{1}".format(feature_name, context["layout"].name)
                         )
-                        out_pdf = os.path.join(output_folder, safe_name + ".pdf")
+                        out_jpg = os.path.join(output_folder, safe_name + ".jpg")
 
                         context["map_frame"].camera.setExtent(export_geom.extent)
                         context["map_frame"].camera.scale = FIXED_SCALE
 
-                        context["layout"].exportToPDF(out_pdf, resolution=300)
-                        messages.addMessage("已输出: {0}".format(out_pdf))
+                        context["layout"].exportToJPEG(out_jpg, resolution=300, jpeg_quality=100)
+                        messages.addMessage("已输出: {0}".format(out_jpg))
                         processed += 1
 
                     if image_layout:
-                        image_layout["export_layer"].definitionQuery = "{0} = {1}".format(oid_delimited, oid)
+                        image_layout["export_layer"].definitionQuery = "{0} = {1}".format(group_id_delimited, group_id)
                         bubble_text = self._build_bubble_text(record, image_layout["layout"].name)
                         image_layout["text_element"].text = bubble_text
                         image_layout["background_text_element"].text = bubble_text
@@ -354,7 +359,7 @@ class CenterFeatureInLayout(object):
                 except arcpy.ExecuteError:
                     raise
                 except Exception as exc:
-                    arcpy.AddWarning("导出失败 OID={0} - {1}".format(oid, str(exc)))
+                    arcpy.AddWarning("导出失败 分区={0} - {1}".format(map_name, str(exc)))
                     skipped += 1
                 finally:
                     if current_image_layer is not None and image_layout is not None:
@@ -377,10 +382,10 @@ class CenterFeatureInLayout(object):
                         pass
             for target_map, export_layer in export_layers:
                 self._remove_temp_export_layer(target_map, export_layer)
-            for temp_layer_file in temp_layer_files:
-                if temp_layer_file and os.path.exists(temp_layer_file):
+            for temp_data_path in temp_data_paths:
+                if temp_data_path and arcpy.Exists(temp_data_path):
                     try:
-                        os.remove(temp_layer_file)
+                        arcpy.management.Delete(temp_data_path)
                     except Exception:
                         pass
 
@@ -455,9 +460,9 @@ class CenterFeatureInLayout(object):
         with arcpy.da.SearchCursor(feature_layer, field_list) as cursor:
             for row in cursor:
                 if include_sheet:
-                    oid, project_name, district_name, county_name, town_name, area_text, sheet, geom = row
+                    oid, project_name, district_name, county_name, town_name, area_value, land_type, sheet, geom = row
                 else:
-                    oid, project_name, district_name, county_name, town_name, area_text, geom = row
+                    oid, project_name, district_name, county_name, town_name, area_value, land_type, geom = row
                     sheet = None
 
                 records.append(
@@ -468,12 +473,135 @@ class CenterFeatureInLayout(object):
                         "district_name": district_name,
                         "county_name": county_name,
                         "town_name": town_name,
-                        "area_text": area_text,
+                        "area_value": area_value,
+                        "land_type": land_type,
                         "sheet": sheet,
                         "geometry": geom,
                     }
                 )
         return records
+
+    def _build_group_records(self, records, include_sheet):
+        groups = []
+        group_by_name = {}
+
+        for record in records:
+            district_name = record.get("district_name")
+            if self._text_value_is_empty(district_name):
+                raise arcpy.ExecuteError("OID={0} 的必需字段值为空: {1}".format(record.get("oid"), DISTRICT_FIELD))
+
+            group_key = self._format_text_value(district_name)
+            if group_key not in group_by_name:
+                group = {
+                    "group_id": len(groups) + 1,
+                    "name": group_key,
+                    "district_name": group_key,
+                    "project_name": record.get("project_name"),
+                    "county_name": record.get("county_name"),
+                    "town_name": record.get("town_name"),
+                    "sheet": record.get("sheet"),
+                    "oid_list": [],
+                    "geometry": None,
+                    "total_area": 0.0,
+                    "land_type_areas": [],
+                    "land_type_index": {},
+                }
+                groups.append(group)
+                group_by_name[group_key] = group
+            else:
+                group = group_by_name[group_key]
+
+            group["oid_list"].append(record.get("oid"))
+            self._validate_group_text_value(group, record, PROJECT_FIELD, "project_name")
+            self._validate_group_text_value(group, record, COUNTY_FIELD, "county_name")
+            self._validate_group_text_value(group, record, TOWN_FIELD, "town_name")
+
+            area_value = self._parse_area_value(record.get("area_value"), record.get("oid"))
+            land_type = record.get("land_type")
+            if self._text_value_is_empty(land_type):
+                raise arcpy.ExecuteError("OID={0} 的必需字段值为空: {1}".format(record.get("oid"), LAND_TYPE_FIELD))
+            land_type_text = self._format_text_value(land_type)
+
+            group["total_area"] += area_value
+            if land_type_text not in group["land_type_index"]:
+                group["land_type_index"][land_type_text] = len(group["land_type_areas"])
+                group["land_type_areas"].append({"name": land_type_text, "area": 0.0})
+            group["land_type_areas"][group["land_type_index"][land_type_text]]["area"] += area_value
+
+            geom = record.get("geometry")
+            if geom is None or self._is_empty_geometry(geom):
+                raise arcpy.ExecuteError("OID={0} 的图斑几何为空，无法按分区合并。".format(record.get("oid")))
+            if group["geometry"] is None:
+                group["geometry"] = geom
+            else:
+                group["geometry"] = group["geometry"].union(geom)
+
+            if include_sheet:
+                self._validate_group_sheet_value(group, record)
+
+        for group in groups:
+            group.pop("land_type_index", None)
+            if self._text_value_is_empty(group.get("project_name")):
+                raise arcpy.ExecuteError("分区 {0} 的必需字段值为空: {1}".format(group["name"], PROJECT_FIELD))
+            if self._text_value_is_empty(group.get("county_name")):
+                raise arcpy.ExecuteError("分区 {0} 的必需字段值为空: {1}".format(group["name"], COUNTY_FIELD))
+            if self._text_value_is_empty(group.get("town_name")):
+                raise arcpy.ExecuteError("分区 {0} 的必需字段值为空: {1}".format(group["name"], TOWN_FIELD))
+
+        return groups
+
+    def _validate_group_text_value(self, group, record, field_label, record_key):
+        value = record.get(record_key)
+        if self._text_value_is_empty(value):
+            raise arcpy.ExecuteError("OID={0} 的必需字段值为空: {1}".format(record.get("oid"), field_label))
+
+        value_text = self._format_text_value(value)
+        group_value = group.get(record_key)
+        if self._text_value_is_empty(group_value):
+            group[record_key] = value_text
+            return
+
+        if self._format_text_value(group_value) != value_text:
+            raise arcpy.ExecuteError(
+                "分区 {0} 内字段 {1} 存在不同值，无法合并: {2}、{3}".format(
+                    group["name"],
+                    field_label,
+                    self._format_text_value(group_value),
+                    value_text,
+                )
+            )
+
+    def _validate_group_sheet_value(self, group, record):
+        sheet_value = record.get("sheet")
+        if self._text_value_is_empty(sheet_value):
+            raise arcpy.ExecuteError("OID={0} 的 {1} 为空，无法匹配影像。".format(record.get("oid"), SHEET_FIELD))
+
+        sheet_text = self._format_text_value(sheet_value)
+        group_sheet = group.get("sheet")
+        if self._text_value_is_empty(group_sheet):
+            group["sheet"] = sheet_text
+            return
+
+        if self._normalize_sheet_key(group_sheet) != self._normalize_sheet_key(sheet_text):
+            raise arcpy.ExecuteError(
+                "分区 {0} 内存在多个不同 {1}，无法确定 2024 年现状图影像: {2}、{3}".format(
+                    group["name"],
+                    SHEET_FIELD,
+                    self._format_text_value(group_sheet),
+                    sheet_text,
+                )
+            )
+
+    def _parse_area_value(self, value, oid):
+        if self._text_value_is_empty(value):
+            raise arcpy.ExecuteError("OID={0} 的必需字段值为空: {1}".format(oid, AREA_VALUE_FIELD))
+
+        try:
+            return float(u"{0}".format(value).replace(",", "").strip())
+        except Exception:
+            raise arcpy.ExecuteError(
+                "OID={0} 的 {1} 不是有效数字: {2}".format(oid, AREA_VALUE_FIELD, value)
+            )
 
     def _build_bubble_text(self, record, layout_name):
         values = {
@@ -481,7 +609,6 @@ class CenterFeatureInLayout(object):
             DISTRICT_FIELD: record.get("district_name"),
             COUNTY_FIELD: record.get("county_name"),
             TOWN_FIELD: record.get("town_name"),
-            AREA_FIELD: record.get("area_text"),
         }
         empty_fields = []
         for field_name, value in values.items():
@@ -505,7 +632,7 @@ class CenterFeatureInLayout(object):
                 self._format_text_value(values[COUNTY_FIELD]),
                 self._format_text_value(values[TOWN_FIELD]),
             ),
-            "面  积：{0}".format(self._format_text_value(values[AREA_FIELD])),
+            "面  积：{0}".format(self._build_area_summary_text(record)),
             "（该项目不占用基本农田）",
         ]
 
@@ -515,6 +642,25 @@ class CenterFeatureInLayout(object):
             lines[-1] += "（红线为项目占地位置）"
 
         return "\n".join(lines)
+
+    def _build_area_summary_text(self, record):
+        total_text = self._format_area_number(record.get("total_area", 0.0))
+        parts = []
+        for item in record.get("land_type_areas", []):
+            parts.append(
+                "{0}{1}公顷".format(
+                    item["name"],
+                    self._format_area_number(item["area"]),
+                )
+            )
+
+        if parts:
+            return "总规模{0}公顷，其中{1}".format(total_text, "、".join(parts))
+        return "总规模{0}公顷".format(total_text)
+
+    def _format_area_number(self, value):
+        text = "{0:.4f}".format(float(value))
+        return text.rstrip("0").rstrip(".")
 
     def _build_image_lookup(self, image_folder):
         candidates = {}
@@ -543,12 +689,12 @@ class CenterFeatureInLayout(object):
 
     def _validate_required_images(self, records, image_lookup):
         missing = []
-        empty_oids = []
+        empty_groups = []
         seen_missing = set()
         for record in records:
             sheet_name = record["sheet"]
             if sheet_name in (None, "") or self._normalize_sheet_key(sheet_name) == "":
-                empty_oids.append(record["oid"])
+                empty_groups.append(record["name"])
                 continue
 
             key = self._normalize_sheet_key(sheet_name)
@@ -556,10 +702,10 @@ class CenterFeatureInLayout(object):
                 missing.append(u"{0}".format(sheet_name))
                 seen_missing.add(key)
 
-        if empty_oids:
+        if empty_groups:
             raise arcpy.ExecuteError(
-                "以下图斑的 {0} 为空，无法匹配影像: {1}".format(
-                    SHEET_FIELD, "、".join([u"{0}".format(oid) for oid in empty_oids])
+                "以下分区的 {0} 为空，无法匹配影像: {1}".format(
+                    SHEET_FIELD, "、".join([u"{0}".format(name) for name in empty_groups])
                 )
             )
 
@@ -694,6 +840,58 @@ class CenterFeatureInLayout(object):
             return data_element.catalogPath
 
         raise arcpy.ExecuteError("无法识别输入图层的数据源路径。")
+
+    def _create_merged_group_feature_class(self, group_records, feature_desc):
+        scratch_workspace = arcpy.env.scratchGDB or arcpy.env.scratchFolder or os.getcwd()
+        if not arcpy.Exists(scratch_workspace) and not os.path.exists(scratch_workspace):
+            os.makedirs(scratch_workspace)
+
+        feature_class_name = arcpy.CreateUniqueName("codex_grouped_parcels", scratch_workspace)
+        spatial_reference = getattr(feature_desc, "spatialReference", None)
+        arcpy.management.CreateFeatureclass(
+            os.path.dirname(feature_class_name),
+            os.path.basename(feature_class_name),
+            "POLYGON",
+            spatial_reference=spatial_reference,
+        )
+        arcpy.management.AddField(feature_class_name, GROUP_ID_FIELD, "LONG")
+        arcpy.management.AddField(feature_class_name, GROUP_NAME_FIELD, "TEXT", field_length=255)
+
+        with arcpy.da.InsertCursor(
+            feature_class_name,
+            [GROUP_ID_FIELD, GROUP_NAME_FIELD, "SHAPE@"],
+        ) as cursor:
+            for group in group_records:
+                cursor.insertRow(
+                    [
+                        group["group_id"],
+                        self._format_text_value(group["name"]),
+                        group["geometry"],
+                    ]
+                )
+
+        return feature_class_name
+
+    def _add_temp_merged_export_layer(self, target_map, merged_feature_class, symbol_name, messages):
+        temp_name = "__CODEx_Export_{0}__".format(self._sanitize_filename(symbol_name))
+
+        for lyr in target_map.listLayers():
+            if lyr.name == temp_name:
+                target_map.removeLayer(lyr)
+
+        added = target_map.addDataFromPath(merged_feature_class)
+        export_layer = added[0] if isinstance(added, list) else added
+        export_layer.name = temp_name
+        self._apply_gallery_symbol(export_layer, symbol_name, messages)
+
+        all_layers = target_map.listLayers()
+        if len(all_layers) > 1:
+            for ref_layer in all_layers:
+                if ref_layer.name != temp_name:
+                    target_map.moveLayer(ref_layer, export_layer, "BEFORE")
+                    break
+
+        return export_layer
 
     def _add_temp_export_layer(self, target_map, source_dataset, source_layer, temp_layer_file, symbol_name, messages):
         temp_name = "__CODEx_Export_{0}__".format(self._sanitize_filename(symbol_name))
