@@ -96,7 +96,7 @@ class CenterFeatureInLayout(object):
             parameterType="Optional",
             direction="Input",
         )
-        param_leader_wedge_width.value = 0.5
+        param_leader_wedge_width.value = 1
         params.append(param_leader_wedge_width)
 
         param_bubble_clearance = arcpy.Parameter(
@@ -154,7 +154,7 @@ class CenterFeatureInLayout(object):
         export_layout_2 = self._parameter_as_bool(parameters[2], True)
         export_image_layout = self._parameter_as_bool(parameters[3], True)
         image_folder = parameters[4].valueAsText
-        leader_wedge_width_cm = 0.5
+        leader_wedge_width_cm = 1.0
         bubble_clearance_cm = 2.0
         bubble_page_margin_cm = 0.5
         output_folder = parameters[8].valueAsText
@@ -164,7 +164,7 @@ class CenterFeatureInLayout(object):
             raise arcpy.ExecuteError("请至少勾选一个输出布局。")
 
         if export_image_layout:
-            leader_wedge_width_cm = self._parameter_as_float(parameters[5], 0.5)
+            leader_wedge_width_cm = self._parameter_as_float(parameters[5], 1.0)
             bubble_clearance_cm = self._parameter_as_float(parameters[6], 2.0)
             bubble_page_margin_cm = self._parameter_as_float(parameters[7], 0.5)
             if not image_folder:
@@ -312,7 +312,7 @@ class CenterFeatureInLayout(object):
                         safe_name = self._sanitize_filename(
                             u"{0}_{1}".format(feature_name, image_layout["layout"].name)
                         )
-                        out_pdf = os.path.join(output_folder, safe_name + ".pdf")
+                        out_jpg = os.path.join(output_folder, safe_name + ".jpg")
 
                         image_layout["map_frame"].camera.setExtent(image_extent)
                         image_layout["map_frame"].camera.scale = FIXED_SCALE
@@ -348,8 +348,8 @@ class CenterFeatureInLayout(object):
                         else:
                             self._sync_background_text_to_foreground(image_layout)
 
-                        image_layout["layout"].exportToPDF(out_pdf, resolution=300)
-                        messages.addMessage("已输出: {0}".format(out_pdf))
+                        image_layout["layout"].exportToJPEG(out_jpg, resolution=300, jpeg_quality=100)
+                        messages.addMessage("已输出: {0}".format(out_jpg))
                         processed += 1
                 except arcpy.ExecuteError:
                     raise
