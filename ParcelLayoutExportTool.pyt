@@ -8,13 +8,23 @@ PROJECT_FIELD = "项目名称"
 DISTRICT_FIELD = "分区名称"
 COUNTY_FIELD = "县区名称"
 TOWN_FIELD = "乡镇名称"
+VILLAGE_FIELD = "村级名称"
 AREA_VALUE_FIELD = "地块面积"
 LAND_TYPE_FIELD = "二级地类名称"
 NAME_FIELD = DISTRICT_FIELD
-TEXT_VALUE_FIELDS = [PROJECT_FIELD, DISTRICT_FIELD, COUNTY_FIELD, TOWN_FIELD, AREA_VALUE_FIELD, LAND_TYPE_FIELD]
+TEXT_VALUE_FIELDS = [
+    PROJECT_FIELD,
+    DISTRICT_FIELD,
+    COUNTY_FIELD,
+    TOWN_FIELD,
+    VILLAGE_FIELD,
+    AREA_VALUE_FIELD,
+    LAND_TYPE_FIELD,
+]
 SHEET_FIELD = "图幅名"
 GROUP_ID_FIELD = "GROUP_ID"
 GROUP_NAME_FIELD = "GROUP_NAME"
+SQUARE_METERS_PER_HECTARE = 10000.0
 FIXED_SCALE = 5000
 TEXT_ELEMENT_NAME = "动态标志文本"
 TEXT_BACKGROUND_ELEMENT_NAME = "动态标志文本背景框"
@@ -460,9 +470,9 @@ class CenterFeatureInLayout(object):
         with arcpy.da.SearchCursor(feature_layer, field_list) as cursor:
             for row in cursor:
                 if include_sheet:
-                    oid, project_name, district_name, county_name, town_name, area_value, land_type, sheet, geom = row
+                    oid, project_name, district_name, county_name, town_name, village_name, area_value, land_type, sheet, geom = row
                 else:
-                    oid, project_name, district_name, county_name, town_name, area_value, land_type, geom = row
+                    oid, project_name, district_name, county_name, town_name, village_name, area_value, land_type, geom = row
                     sheet = None
 
                 records.append(
@@ -473,6 +483,7 @@ class CenterFeatureInLayout(object):
                         "district_name": district_name,
                         "county_name": county_name,
                         "town_name": town_name,
+                        "village_name": village_name,
                         "area_value": area_value,
                         "land_type": land_type,
                         "sheet": sheet,
@@ -499,6 +510,7 @@ class CenterFeatureInLayout(object):
                     "project_name": record.get("project_name"),
                     "county_name": record.get("county_name"),
                     "town_name": record.get("town_name"),
+                    "village_name": record.get("village_name"),
                     "sheet": record.get("sheet"),
                     "oid_list": [],
                     "geometry": None,
@@ -515,6 +527,7 @@ class CenterFeatureInLayout(object):
             self._validate_group_text_value(group, record, PROJECT_FIELD, "project_name")
             self._validate_group_text_value(group, record, COUNTY_FIELD, "county_name")
             self._validate_group_text_value(group, record, TOWN_FIELD, "town_name")
+            self._validate_group_text_value(group, record, VILLAGE_FIELD, "village_name")
 
             area_value = self._parse_area_value(record.get("area_value"), record.get("oid"))
             land_type = record.get("land_type")
@@ -547,6 +560,8 @@ class CenterFeatureInLayout(object):
                 raise arcpy.ExecuteError("分区 {0} 的必需字段值为空: {1}".format(group["name"], COUNTY_FIELD))
             if self._text_value_is_empty(group.get("town_name")):
                 raise arcpy.ExecuteError("分区 {0} 的必需字段值为空: {1}".format(group["name"], TOWN_FIELD))
+            if self._text_value_is_empty(group.get("village_name")):
+                raise arcpy.ExecuteError("分区 {0} 的必需字段值为空: {1}".format(group["name"], VILLAGE_FIELD))
 
         return groups
 
@@ -597,7 +612,7 @@ class CenterFeatureInLayout(object):
             raise arcpy.ExecuteError("OID={0} 的必需字段值为空: {1}".format(oid, AREA_VALUE_FIELD))
 
         try:
-            return float(u"{0}".format(value).replace(",", "").strip())
+            return float(u"{0}".format(value).replace(",", "").strip()) / SQUARE_METERS_PER_HECTARE
         except Exception:
             raise arcpy.ExecuteError(
                 "OID={0} 的 {1} 不是有效数字: {2}".format(oid, AREA_VALUE_FIELD, value)
@@ -609,6 +624,7 @@ class CenterFeatureInLayout(object):
             DISTRICT_FIELD: record.get("district_name"),
             COUNTY_FIELD: record.get("county_name"),
             TOWN_FIELD: record.get("town_name"),
+            VILLAGE_FIELD: record.get("village_name"),
         }
         empty_fields = []
         for field_name, value in values.items():
@@ -628,9 +644,10 @@ class CenterFeatureInLayout(object):
                 self._format_text_value(values[PROJECT_FIELD]),
                 self._format_text_value(values[DISTRICT_FIELD]),
             ),
-            "权  属：{0}{1}".format(
+            "权  属：{0}{1}{2}".format(
                 self._format_text_value(values[COUNTY_FIELD]),
                 self._format_text_value(values[TOWN_FIELD]),
+                self._format_text_value(values[VILLAGE_FIELD]),
             ),
             "面  积：{0}".format(self._build_area_summary_text(record)),
             "（该项目不占用基本农田）",
