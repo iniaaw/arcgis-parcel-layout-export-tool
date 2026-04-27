@@ -259,6 +259,7 @@ class CenterFeatureInLayout(object):
 
         export_layers = []
         temp_data_paths = []
+        image_text_exports = {}
         try:
             merged_feature_class = self._create_merged_group_feature_class(
                 group_records,
@@ -367,6 +368,7 @@ class CenterFeatureInLayout(object):
                         image_layout["layout"].exportToJPEG(out_jpg, resolution=300, jpeg_quality=100)
                         messages.addMessage("已输出: {0}".format(out_jpg))
                         processed += 1
+                        self._add_image_text_export_entry(image_text_exports, record, bubble_text)
                 except arcpy.ExecuteError:
                     raise
                 except Exception as exc:
@@ -375,6 +377,9 @@ class CenterFeatureInLayout(object):
                 finally:
                     if current_image_layer is not None and image_layout is not None:
                         self._remove_temp_export_layer(image_layout["target_map"], current_image_layer)
+
+            if image_text_exports:
+                self._write_image_text_exports(output_folder, image_text_exports, messages)
         finally:
             for context in layouts:
                 context["text_element"].text = context["original_text"]
@@ -687,6 +692,22 @@ class CenterFeatureInLayout(object):
     def _format_area_number(self, value):
         text = "{0:.4f}".format(float(value))
         return text.rstrip("0").rstrip(".")
+
+    def _add_image_text_export_entry(self, image_text_exports, record, bubble_text):
+        project_name = self._format_text_value(record.get("project_name"))
+        image_text_exports.setdefault(project_name, []).append(bubble_text)
+
+    def _write_image_text_exports(self, output_folder, image_text_exports, messages):
+        for project_name, text_items in image_text_exports.items():
+            if not text_items:
+                continue
+
+            safe_name = self._sanitize_filename(project_name)
+            out_txt = os.path.join(output_folder, safe_name + ".txt")
+            with open(out_txt, "w", encoding="utf-8-sig") as text_file:
+                text_file.write("\n\n".join(text_items))
+                text_file.write("\n")
+            messages.addMessage("已输出文本: {0}".format(out_txt))
 
     def _wrap_text_line(self, text, max_chars):
         value = u"{0}".format(text)
